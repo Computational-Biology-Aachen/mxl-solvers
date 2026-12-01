@@ -2,6 +2,7 @@
  * step sizes (as diffrax's), so it is checked against central differences of da_replay, which
  * re-solves the tape's steps at perturbed parameters, at loose and tight tolerances. Errors are
  * relative, max-norm over the gradient. Build and run with `make test`. */
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -303,6 +304,160 @@ static void check_nan_jacobian(void) {
   }
 }
 
+
+static void model_growth(int n, double t, double *y, double *f, double *p) {
+  (void)n;
+  (void)t;
+  (void)p;
+  f[0] = 1 - y[0] * sqrt(y[0]);
+  f[1] = y[0] - y[1];
+}
+
+static void jac_growth_symbolic(int n, double t, double *y, double *J, double *p) {
+  (void)t;
+  (void)p;
+  J[0] = -(sqrt(y[0]) + y[0] / (2 * sqrt(y[0])));
+  J[1] = 1;
+  J[0 + n] = 0;
+  J[1 + n] = -1;
+}
+
+static void jac_growth_exact(int n, double t, double *y, double *J, double *p) {
+  (void)t;
+  (void)p;
+  J[0] = -1.5 * sqrt(y[0]);
+  J[1] = 1;
+  J[0 + n] = 0;
+  J[1 + n] = -1;
+}
+
+/* One-sided fallback: a column whose central difference isn't finite because y - h or y + h
+ * leaves the model's domain. Models of (a, b) with a at a domain boundary, counting evaluations. */
+static int n_evals;
+
+/* f = (s a sqrt(s a), 2 a + b): smooth with df0/da = 0 at a = 0, defined for s a >= 0 */
+static void model_edge(int n, double t, double *y, double *f, double *p) {
+  (void)n;
+  (void)t;
+  n_evals++;
+  const double sa = p[0] * y[0];
+  f[0] = sa * sqrt(sa);
+  f[1] = 2 * y[0] + y[1];
+}
+
+/* d(s a sqrt(s a))/da written as s (sqrt(s a) + s a / (2 sqrt(s a))): 0 / 0 = NaN at a = 0 */
+static void jac_edge(int n, double t, double *y, double *J, double *p) {
+  (void)t;
+  const double sa = p[0] * y[0];
+  J[0] = p[0] * (sqrt(sa) + sa / (2 * sqrt(sa)));
+  J[1] = 2;
+  J[0 + n] = 0;
+  J[1 + n] = 1;
+}
+
+/* f = (sqrt(a) + sqrt(-a), b): defined only at a = 0, so no difference in a is finite */
+static void model_point(int n, double t, double *y, double *f, double *p) {
+  (void)n;
+  (void)t;
+  (void)p;
+  n_evals++;
+  f[0] = sqrt(y[0]) + sqrt(-y[0]);
+  f[1] = y[1];
+}
+
+static void jac_point(int n, double t, double *y, double *J, double *p) {
+  (void)t;
+  (void)p;
+  J[0] = 0.5 / sqrt(y[0]) - 0.5 / sqrt(-y[0]);
+  J[1] = 0;
+  J[0 + n] = 0;
+  J[1 + n] = 1;
+}
+
+static void check_jacobian(const char *name, int ok) {
+  if (!ok) {
+    printf("  FAIL: %s\n", name);
+    failures++;
+  }
+}
+
+static void check_one_sided_jacobian(void) {
+  /* Forward (s = 1) and backward (s = -1), exact column (0, 2). df0/da is off by the one-sided
+   * truncation error sqrt(h1) ~ 4e-7, df1/da by rounding, eps |f1| / h1 ~ 4e-4 relative */
+  const double sides[2] = {1.0, -1.0};
+  for (int k = 0; k < 2; k++) {
+    double y[2] = {0.0, 0.3}, p[1] = {sides[k]}, J[4];
+    n_evals = 0;
+    int replaced = finite_jacobian(model_edge, jac_edge, 2, 0.0, y, J, p);
+    const double err0 = fabs(J[0]), err1 = fabs(J[1] - 2) / 2;
+    /* 2 central + f(y) + forward (+ backward) */
+    const int evals = k == 0 ? 4 : 5;
+    printf("finite_jacobian %s difference at a domain edge: %d column replaced, %d evaluations, "
+           "abs. error %.2e (exact 0), rel. error %.2e\n",
+           k == 0 ? "forward" : "backward", replaced, n_evals, err0, err1);
+    check_jacobian("one-sided difference", replaced == 1 && n_evals == evals && err0 < 1e-6 &&
+                                               err1 < 1e-3 && J[2] == 0 && J[3] == 1 &&
+                                               y[0] == 0 && y[1] == 0.3);
+  }
+
+  /* Nothing finite: the column stays non-finite, as before */
+  {
+    double y[2] = {0.0, 0.3}, J[4];
+    int replaced = finite_jacobian(model_point, jac_point, 2, 0.0, y, J, NULL);
+    printf("finite_jacobian with no finite difference: %d column replaced, column (%g, %g)\n",
+           replaced, J[0], J[1]);
+    check_jacobian("non-finite column", replaced == 1 && !isfinite(J[0]) && J[3] == 1);
+  }
+
+  /* A column whose central difference is finite is bit-identical to central differences, and
+   * f(y) isn't evaluated */
+  {
+    double y[N] = {0.7, 0.3, 0.2}, k[NP] = {0.8, 2.0, 1.5, 0.4, 0.1}, J[N * N];
+    double yh[N] = {0.7, 0.3, 0.2}, up[N], down[N];
+    const double h = cbrt(DBL_EPSILON) * fmax(fabs(y[1]), 1e-5);
+    yh[1] = y[1] + h;
+    model(N, 0.0, yh, up, k);
+    yh[1] = y[1] - h;
+    model(N, 0.0, yh, down, k);
+    int same = 1;
+    finite_jacobian(model, jac_nan, N, 0.0, y, J, k);
+    for (int i = 0; i < N; i++) same = same && J[i + 1 * N] == (up[i] - down[i]) / (2.0 * h);
+    printf("finite_jacobian with a finite central difference: %s\n",
+           same ? "bit-identical" : "changed");
+    check_jacobian("central column unchanged", same);
+  }
+
+  /* RADAU5 from a = 0 with the symbolic Jacobian (NaN at a = 0) vs the simplified one:
+   * a' = 1 - a sqrt(a), b' = a - b */
+  {
+    const double y0[2] = {0.0, 0.0}, seg_end[1] = {2.0}, pars[1] = {1.0};
+    const double t_points[3] = {0.5, 1.0, 2.0};
+    const int kind[2] = {0, 0}, index[2] = {0, 1};
+    double pred[2][6];
+    for (int v = 0; v < 2; v++) {
+      DaTape *tape = NULL;
+      int st = da_forward((intptr_t)model_growth, v == 0 ? (intptr_t)jac_growth_symbolic
+                                                         : (intptr_t)jac_growth_exact,
+                          0, DA_METHOD_RADAU5, 2, y0, 1, 1, seg_end, pars, 3, t_points, 2, kind,
+                          index, 0, 1e-8, 1e-10, 100000, DA_FORWARD_JAC, 1.0, 0.0, pred[v], &tape);
+      da_free(tape);
+      if (st != 0) {
+        printf("radau5 with a NaN Jacobian at y0 (%s): status %d\n", v == 0 ? "symbolic" : "exact",
+               st);
+        check_jacobian("radau5 from a domain edge", 0);
+        return;
+      }
+    }
+    double e = 0, s = 0;
+    for (int i = 0; i < 6; i++) {
+      e = fmax(e, fabs(pred[0][i] - pred[1][i]));
+      s = fmax(s, fabs(pred[1][i]));
+    }
+    printf("radau5 with a NaN Jacobian at y0: rel. difference to the exact Jacobian %.2e\n", e / s);
+    check_jacobian("radau5 from a domain edge", e / s < 1e-6);
+  }
+}
+
 int main(void) {
   for (g_method = DA_METHOD_RADAU5; g_method <= DA_METHOD_CVODE_ADAMS; g_method++) {
     /* The solvers' own Newton tolerance, and one 1000x tighter, where the gradient agrees
@@ -322,6 +477,7 @@ int main(void) {
     check_tape_limit();
   }
   check_nan_jacobian();
+  check_one_sided_jacobian();
   if (failures) {
     printf("%d FAILED\n", failures);
     return 1;

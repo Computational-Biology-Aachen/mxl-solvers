@@ -650,6 +650,8 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
     free(s);
     return rc;
   }
+  /* SOLVER_CVODE_*: sensitivities by CVODES' corrector, g_aug_fn as their RHS */
+  s->P.plain_fn = g_plain_fn;
   rc = exp_check_fit_idx(&s->P, n_theta, theta_idx);
   if (rc == 0 && prior_table_check(&s->priors, n_theta) != 0) rc = -8;
   if (rc == 0 && session_m(s) < n_theta) rc = -7; /* lmder needs m >= n */

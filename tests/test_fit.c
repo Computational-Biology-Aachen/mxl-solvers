@@ -953,7 +953,7 @@ static void test_prior_table_lifecycle(void) {
     check_rc("ln prior of a negative start -> -2", rc == -2, rc);
 }
 
-static void test_steady_state(void) {
+static void test_steady_state(int solver, const char *name) {
     /* Steady state of A (target 0) and B (target 1) for kf = 2, kr = 1 */
     double y0[2] = {1.0, 0.0}, pars[2] = {1.0, 2.0}, scale[2] = {1.0, 1.0};
     double data_t[1] = {0.0}, data[2] = {1.0 / 3.0, 2.0 / 3.0}, seg_t_end[1] = {0.0};
@@ -962,15 +962,46 @@ static void test_steady_state(void) {
     jacobian_set_plain_fn((intptr_t)isomer);
     jacobian_set_augmented_fn((intptr_t)isomer_aug);
     int rc = jacobian_init(2, y0, 2, pars, 2, theta, logf, 2, kind, idx, scale, 0, NULL, 1, exp_kind,
-                           n_seg, n_pts, 1, seg_t_end, NULL, 1, data_t, data, 0, SOLVER_RADAU5,
+                           n_seg, n_pts, 1, seg_t_end, NULL, 1, data_t, data, 0, solver,
                            1e-10, 1e-12, 1e-10, 1e6, -1.0, 0);
     int info = rc == 0 ? run(jacobian_chunk) : -1;
     double out[2];
     jacobian_get_params(out);
+    char label[96];
     /* Only the ratio kf / kr is identifiable from a steady state */
-    check("lmder steady state (ratio)", rc == 0 && info >= 1 && info <= 4,
-          fabs(out[0] / out[1] - 2.0) / 2.0, 1e-6);
-    check("lmder steady state (residual)", rc == 0, jacobian_get_residual_norm(), 1e-8);
+    snprintf(label, sizeof label, "%s (ratio)", name);
+    check(label, rc == 0 && info >= 1 && info <= 4, fabs(out[0] / out[1] - 2.0) / 2.0, 1e-6);
+    snprintf(label, sizeof label, "%s (residual)", name);
+    check(label, rc == 0, jacobian_get_residual_norm(), 1e-8);
+    jacobian_free();
+}
+
+/* The Jacobian of the residuals of x' = -k x (x0 = 2, 6 points) at k = 1.5, log-fitted:
+ * dr_j / d ln k = -k t_j x0 e^(-k t_j). With SOLVER_CVODE_* the sensitivities come from
+ * CVODES' corrector (run_cvode_sens), with the others from the augmented system. Relative to
+ * the largest entry. */
+static void test_jacobian_vs_closed_form(int solver, const char *name) {
+    const double k = 1.5;
+    double t[6], data[6], y0[1] = {2.0}, pars[1] = {k}, scale[1] = {1.0}, seg_t_end[1] = {3.0};
+    for (int j = 0; j < 6; j++) {
+        t[j] = 0.5 * (j + 1);
+        data[j] = 2.0 * exp(-0.7 * t[j]);
+    }
+    int theta[1] = {0}, logf[1] = {1}, kind[1] = {TARGET_STATE}, idx[1] = {0};
+    int exp_kind[1] = {EXP_TIME_COURSE}, n_seg[1] = {1}, n_pts[1] = {6};
+    jacobian_set_plain_fn((intptr_t)decay);
+    jacobian_set_augmented_fn((intptr_t)decay_aug);
+    int rc = jacobian_init(1, y0, 1, pars, 1, theta, logf, 1, kind, idx, scale, 0, NULL, 1, exp_kind,
+                           n_seg, n_pts, 1, seg_t_end, NULL, 6, t, data, 0, solver, 1e-10, 1e-12, 1e-10,
+                           1e6, -1.0, 0);
+    double J[6], err = 0.0, big = 0.0;
+    if (rc == 0) rc = jacobian_get_jacobian(J);
+    for (int j = 0; j < 6; j++) {
+        double ref = -k * t[j] * 2.0 * exp(-k * t[j]);
+        if (fabs(ref) > big) big = fabs(ref);
+        if (fabs(J[j] - ref) > err) err = fabs(J[j] - ref);
+    }
+    check(name, rc == 0, err / big, 1e-7);
     jacobian_free();
 }
 
@@ -980,7 +1011,15 @@ int main(void) {
     test_time_course("lmder lsoda time course (log)", 1, SOLVER_LSODA, 1);
     test_time_course("lmdif radau5 time course (log)", 0, SOLVER_RADAU5, 1);
     test_time_course("lmdif lsoda time course (log)", 0, SOLVER_LSODA, 1);
-    test_steady_state();
+    test_time_course("lmder cvode bdf time course (log)", 1, SOLVER_CVODE_BDF, 1);
+    test_time_course("lmder cvode adams time course (linear)", 1, SOLVER_CVODE_ADAMS, 0);
+    test_time_course("lmdif cvode bdf time course (log)", 0, SOLVER_CVODE_BDF, 1);
+    test_steady_state(SOLVER_RADAU5, "lmder steady state");
+    test_steady_state(SOLVER_CVODE_BDF, "lmder cvode bdf steady state");
+    test_steady_state(SOLVER_CVODE_ADAMS, "lmder cvode adams steady state");
+    test_jacobian_vs_closed_form(SOLVER_RADAU5, "jacobian = closed form, radau5 (augmented)");
+    test_jacobian_vs_closed_form(SOLVER_CVODE_BDF, "jacobian = closed form, cvode bdf (CVODES)");
+    test_jacobian_vs_closed_form(SOLVER_CVODE_ADAMS, "jacobian = closed form, cvode adams (CVODES)");
     test_cancel();
     test_prior_jacobian();
     test_prior_hard_box();

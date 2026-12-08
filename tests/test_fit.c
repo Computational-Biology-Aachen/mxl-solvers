@@ -785,25 +785,78 @@ static void record_progress(int nfev, double norm) {
     kq_fail = 0;
 }
 
-/* A Normal prior pulls q to 5 through a hard box [0, 1]: the fit ends inside the box without a
- * single simulation outside it. An infeasible trial point has every residual at one value P
- * (norm sqrt(m) P), at least 1e5, not inflated by the penalty rows of a failed solve. */
+/* A Normal prior pulls q to 5 through a hard box [0, 1]. The box is no residual row but a bound
+ * for lmder_bc: the fit converges with q exactly on 1 and k at the data's 0.7, without a single
+ * simulation or infeasible trial point outside the box. At the optimum the residual norm is the
+ * Normal row's |1 - 5| / 1 = 4 alone (the data fit exactly). */
 static void test_prior_hard_box(void) {
     int col[2] = {1, 1}, tr[2] = {0, 0};
     double lo[2] = {5.0, 0.0}, hi[2] = {5.0, 1.0}, sc[2] = {1.0, 0.0}, mu[2] = {1.0, 1.0};
-    const int m = 6 + 2;
+    const int m = 6 + 1;
     for (int fail_first = 0; fail_first < 2; fail_first++) {
         jacobian_set_priors(2, col, tr, lo, hi, sc, mu);
         jacobian_set_progress_fn((intptr_t)record_progress);
         prog_n = 0;
         kq_max_q = 0.0;
-        /* The init evaluation fails: penalty rows of 1e3 would make P 1e6 */
+        /* The init evaluation fails (penalty rows of 1e3) */
         kq_fail = fail_first;
         int rc = init_kq(1.5, 0.5, 0, 1.0, 6, 1);
         int info = rc == 0 ? run(jacobian_chunk) : -1;
         double out[2];
         jacobian_get_params(out);
+        double norm = jacobian_get_residual_norm();
         jacobian_free();
+        jacobian_set_progress_fn(0);
+        int n_infeasible = 0;
+        for (int i = 0; i < prog_n; i++) n_infeasible += prog_norm[i] / sqrt((double)m) >= 1e4;
+        char name[64];
+        snprintf(name, sizeof name, "hard box binds, q on it%s", fail_first ? " (failed first solve)" : "");
+        check(name, rc == 0 && info >= 1 && info <= 4 && out[1] == 1.0, fabs(out[1] - 1.0), 0.0);
+        check("  ... k at the data's 0.7", rc == 0, fabs(out[0] - 0.7) / 0.7, 1e-6);
+        check("  ... the box adds no row: norm 4", rc == 0, fabs(norm - 4.0) / 4.0, 1e-6);
+        check("  ... never simulated outside the box", kq_max_q <= 1.0, 0.0, 0.0);
+        check_rc("  ... no infeasible trial point", n_infeasible == 0, n_infeasible);
+    }
+
+    /* Boxes are intersected per column; an empty one, or a start outside it, fails init (-2) */
+    double lo2[2] = {0.0, 0.6}, hi2[2] = {1.0, 2.0}, sc2[2] = {0.0, 0.0};
+    jacobian_set_priors(2, col, tr, lo2, hi2, sc2, mu);
+    int rc = init_kq(1.5, 0.5, 0, 1.0, 6, 0);
+    jacobian_free();
+    check_rc("start outside the intersected box: -2", rc == -2, rc);
+    double lo3[2] = {0.0, 2.0}, hi3[2] = {1.0, 3.0};
+    jacobian_set_priors(2, col, tr, lo3, hi3, sc2, mu);
+    rc = init_kq(1.5, 0.5, 0, 1.0, 6, 0);
+    jacobian_free();
+    check_rc("empty box: -2", rc == -2, rc);
+    /* q log-fitted: a box [0, 1] on q is (-inf, 0] on x = ln q */
+    double lo4[1] = {0.0}, hi4[1] = {1.0}, sc4[1] = {0.0};
+    jacobian_set_priors(1, col, tr, lo4, hi4, sc4, mu);
+    rc = init_kq(1.5, 0.5, 1, 1.0, 6, 0);
+    int info = rc == 0 ? run(jacobian_chunk) : -1;
+    double out[2];
+    jacobian_get_params(out);
+    jacobian_free();
+    check("log-fitted q in a box [0, 1]: k at 0.7", rc == 0 && info >= 1 && info <= 4 && out[1] <= 1.0,
+          fabs(out[0] - 0.7) / 0.7, 1e-6);
+}
+
+/* A LogNormal-like row on q (ln q, loc ln 1e-6) asks for Gauss-Newton steps of -13 q and more: q
+ * <= 0 is infeasible under the logarithm. An infeasible trial point has every residual at one
+ * value P (norm sqrt(m) P), at least 1e5, not inflated by the penalty rows of a failed solve;
+ * with large residuals P = 1e3 max|r| of the start, kept across chunks. */
+static void test_prior_infeasible_value(void) {
+    const int m = 6 + 1;
+    const double loc = log(1e-6);
+    for (int fail_first = 0; fail_first < 2; fail_first++) {
+        set_one_prior(1, 1, loc, loc, 1.0, 1.0);
+        jacobian_set_progress_fn((intptr_t)record_progress);
+        prog_n = 0;
+        kq_fail = fail_first;
+        int rc = init_kq(1.5, 0.5, 0, 1.0, 6, 1);
+        int info = rc == 0 ? run(jacobian_chunk) : -1;
+        jacobian_free();
+        jacobian_set_progress_fn(0);
         int n_infeasible = 0, all_p = 1;
         for (int i = 0; i < prog_n; i++) {
             double p = prog_norm[i] / sqrt((double)m);
@@ -813,18 +866,12 @@ static void test_prior_hard_box(void) {
             }
         }
         char name[64];
-        snprintf(name, sizeof name, "hard box binds%s", fail_first ? " (failed first solve)" : "");
-        check(name, rc == 0 && info >= 1 && info <= 4 && out[1] <= 1.0, fabs(out[1] - 1.0), 1e-4);
-        check("  ... never simulated outside the box", kq_max_q <= 1.0, 0.0, 0.0);
-        check_rc("  ... infeasible trials all at P = 1e5", n_infeasible > 0 && all_p, n_infeasible);
-        /* k is not asserted: every step towards q > 1 is rejected, so the trust region shrinks
-         * until xtol stops lmder (info 2) with k short of its optimum, as with scipy's lm and
-         * MxlPy's infinite box residual. Hard boxes become real bounds with lmder_bc. */
+        snprintf(name, sizeof name, "infeasible trials at P = 1e5%s", fail_first ? " (failed first solve)" : "");
+        check_rc(name, rc == 0 && info >= 1 && info <= 5 && n_infeasible > 0 && all_p, n_infeasible);
     }
 
-    /* Large residuals (target scale 1e-3): P = 1e3 max|r| of the start, > 1e5, and it stays
-     * that across chunks of 2 evaluations while the residuals shrink. */
-    jacobian_set_priors(2, col, tr, lo, hi, sc, mu);
+    set_one_prior(1, 1, loc, loc, 1.0, 1.0);
+    jacobian_set_progress_fn((intptr_t)record_progress);
     prog_n = 0;
     int rc = init_kq(1.5, 0.5, 0, 1e-3, 6, 1);
     double p_first = -1.0, p_later = -1.0;
@@ -937,6 +984,7 @@ int main(void) {
     test_cancel();
     test_prior_jacobian();
     test_prior_hard_box();
+    test_prior_infeasible_value();
     test_prior_table_lifecycle();
     test_prior_huge_log_step();
     test_vjp_time_course("adjoint vjp radau5 time course", SOLVER_RADAU5);

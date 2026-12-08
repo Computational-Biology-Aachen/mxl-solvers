@@ -9,7 +9,7 @@ The C ODE solvers and fit drivers shared by [MxlPy](https://github.com/Computati
 | `c/decsol.c`, `c/dc_decsol.c` | Linear algebra for RADAU5 | Hairer & Wanner via f2c | `licences/HAIRER-LICENCE.txt` |
 | `c/f2c.h`, `c/libf2c_stubs.c` | The parts of libf2c the f2c output needs | f2c | |
 | `c/lsoda.c`, `c/lsoda.h` | LSODA, switching automatically between Adams (non-stiff) and BDF (stiff) | SciPy `scipy/integrate/src` at main d1d4a8aa11 (the merge of scipy/scipy#26092, which honours the minimum step `RWORK(7)`; still SciPy's latest `lsoda.c` on 2026-11-27), plus optional discrete-adjoint hooks (`nordsieck_tape.h`, unset = unchanged behaviour), a corrector-convergence factor (`conit_scale`) and the local fixes below. Otherwise the code `scipy.integrate` runs. | `licences/SCIPY-LICENCE.txt` |
-| `c/sundials/` | CVODE: variable-order BDF (stiff) and Adams-Moulton (non-stiff), with dense/band matrices, the dense direct linear solver and Newton/fixed-point iteration | [SUNDIALS](https://github.com/LLNL/sundials) v7.9.0 (tag `v7.9.0`), upstream layout, unchanged except the two config headers (below) and `scripts/patches/sundials-nordsieck-tape.patch` (discrete-adjoint hooks on the Nordsieck array, re-applied by `scripts/import-sundials.sh`) | `licences/SUNDIALS-LICENCE.txt` (BSD-3-Clause), `licences/SUNDIALS-NOTICE.txt` |
+| `c/sundials/` | CVODES: variable-order BDF (stiff) and Adams-Moulton (non-stiff), with forward sensitivities (staggered or simultaneous corrector), with dense/band matrices, the dense direct linear solver and Newton/fixed-point iteration | [SUNDIALS](https://github.com/LLNL/sundials) v7.9.0 (tag `v7.9.0`), upstream layout, unchanged except the two config headers (below) and `scripts/patches/sundials-nordsieck-tape.patch` (discrete-adjoint hooks on the Nordsieck array, re-applied by `scripts/import-sundials.sh`) | `licences/SUNDIALS-LICENCE.txt` (BSD-3-Clause), `licences/SUNDIALS-NOTICE.txt` |
 | `c/radau5_wrapper.c`, `c/solver_common.{c,h}` | Single-segment drivers for RADAU5, DOP853, DOPRI5 and LSODA, the registered model function and the output buffer / exact output grid | Written for mxlweb-core | `LICENSE` |
 | `c/fit_experiments.{c,h}` | Experiment layout of the fit drivers: time courses with piecewise-constant parameter protocols and steady states, residuals | Written for mxlweb-core | `LICENSE` |
 | `c/fit_wrapper.c`, `c/jacobian_wrapper.c`, `c/adjoint_wrapper.c` | Fit drivers: Levenberg-Marquardt with finite differences (`lmdif`) or forward sensitivities (`lmder`, an augmented system of states and sensitivities), and Adam over the continuous adjoint; `adjoint_vjp`, one adjoint gradient (vector-Jacobian product) for MxlPy's fits | Written for mxlweb-core and MxlPy | `LICENSE` |
@@ -38,7 +38,7 @@ These files aren't plain upstream code any more. Don't regenerate or replace the
 
 ## SUNDIALS
 
-`c/sundials/` holds the part of [SUNDIALS](https://github.com/LLNL/sundials) that CVODE needs,
+`c/sundials/` holds the part of [SUNDIALS](https://github.com/LLNL/sundials) that CVODES needs,
 copied by `scripts/import-sundials.sh <sundials-source-dir>` from the v7.9.0 release. It keeps
 upstream's `include/` and `src/` layout, so the files build unchanged. Upstream's copyright and
 SPDX headers stay in every file. Don't edit them here; to upgrade, re-run the script on a newer
@@ -46,7 +46,8 @@ release.
 
 The only files that aren't upstream's are `include/sundials/sundials_config.h` and
 `sundials_export.h`, which SUNDIALS' CMake would generate. They were generated once with CMake
-(CVODE only, 32-bit indices, logging level 0, error checks and profiling off), then trimmed so
+(CVODE only, 32-bit indices, logging level 0, error checks and profiling off; since the CVODES
+swap the module macro reads `SUNDIALS_CVODES`), then trimmed so
 the same files build with gcc, clang, MSVC and emcc. Their headers say what changed. The
 profiler (`sundials_profiler.c`) is left out: it's off, every call to it is behind
 `SUNDIALS_ENABLE_PROFILING`, and its timers don't build in wasm.
@@ -68,7 +69,7 @@ that uses CVODE through these solvers should cite SUNDIALS as its authors ask
   C. S. Woodward, "SUNDIALS: Suite of Nonlinear and Differential/Algebraic Equation Solvers",
   *ACM Transactions on Mathematical Software* 31(3), 363–396, 2005. doi:10.1145/1089014.1089020
 - A. C. Hindmarsh, R. Serban, C. J. Balos, D. J. Gardner, D. R. Reynolds and C. S. Woodward,
-  "User Documentation for CVODE", v7.9.0, 2026.
+  "User Documentation for CVODES", v7.9.0, 2026.
 
 ## Tests
 

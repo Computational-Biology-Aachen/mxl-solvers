@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Copy the parts of SUNDIALS that CVODE needs into c/sundials/, keeping upstream's layout.
+# Copy the parts of SUNDIALS that CVODES needs into c/sundials/, keeping upstream's layout.
 #
 #   scripts/import-sundials.sh <sundials-source-dir>
 #   e.g. scripts/import-sundials.sh ~/src/sundials-7.9.0
 #
 # The source is a release of https://github.com/LLNL/sundials (tarball or checkout of the
 # tag). Files are copied unchanged, then scripts/patches/sundials-*.patch are applied (see
-# each patch's comments; today only the discrete-adjoint hooks on CVODE's Nordsieck array,
+# each patch's comments; today only the discrete-adjoint hooks on CVODES' Nordsieck array,
 # marked "mxl-solvers" in the code). The only files in c/sundials/ that aren't upstream's are
 # include/sundials/sundials_config.h and sundials_export.h, which CMake would generate; they
 # are kept by hand (see their headers) and this script leaves them alone.
 #
-# The list below is CVODE with dense and band matrices, the dense direct linear solver and
+# The list below is CVODES (CVODE plus forward sensitivities; its adjoint module cvodea.c is
+# only there because cvodes_ls.c links against it) with dense and band matrices, the dense direct linear solver and
 # the Newton and fixed-point nonlinear solvers, plus every header those include. The
 # profiler is left out: it's off (see sundials_config.h), every call to it is behind
 # SUNDIALS_ENABLE_PROFILING, and its timers don't build in wasm. To upgrade,
@@ -29,10 +30,10 @@ grep -q "set(PACKAGE_STRING \"SUNDIALS $VERSION\")" "$src/CMakeLists.txt" || {
 }
 
 files=(
-    include/cvode/cvode.h
-    include/cvode/cvode_diag.h
-    include/cvode/cvode_ls.h
-    include/cvode/cvode_proj.h
+    include/cvodes/cvodes.h
+    include/cvodes/cvodes_diag.h
+    include/cvodes/cvodes_ls.h
+    include/cvodes/cvodes_proj.h
     include/nvector/nvector_serial.h
     include/sundials/priv/sundials_context_impl.h
     include/sundials/priv/sundials_errors_impl.h
@@ -67,16 +68,20 @@ files=(
     include/sunmatrix/sunmatrix_sparse.h
     include/sunnonlinsol/sunnonlinsol_fixedpoint.h
     include/sunnonlinsol/sunnonlinsol_newton.h
-    src/cvode/cvode.c
-    src/cvode/cvode_diag_impl.h
-    src/cvode/cvode_fused_stubs.c
-    src/cvode/cvode_impl.h
-    src/cvode/cvode_io.c
-    src/cvode/cvode_ls.c
-    src/cvode/cvode_ls_impl.h
-    src/cvode/cvode_nls.c
-    src/cvode/cvode_proj.c
-    src/cvode/cvode_proj_impl.h
+    src/cvodes/cvodea.c
+    src/cvodes/cvodea_io.c
+    src/cvodes/cvodes.c
+    src/cvodes/cvodes_diag_impl.h
+    src/cvodes/cvodes_impl.h
+    src/cvodes/cvodes_io.c
+    src/cvodes/cvodes_ls.c
+    src/cvodes/cvodes_ls_impl.h
+    src/cvodes/cvodes_nls.c
+    src/cvodes/cvodes_nls_sim.c
+    src/cvodes/cvodes_nls_stg.c
+    src/cvodes/cvodes_nls_stg1.c
+    src/cvodes/cvodes_proj.c
+    src/cvodes/cvodes_proj_impl.h
     src/nvector/serial/nvector_serial.c
     src/sundials/stl/sunstl_vector.h
     src/sundials/sundials_adiak_metadata.h

@@ -5,8 +5,8 @@
 #   e.g. scripts/vendor.sh ../../pkg-py/mxlpy-native/c/vendor c/radau5.c c/sundials licences/HAIRER-LICENCE.txt
 #
 # Files are given relative to this repo. They land in <dest-dir> at their path below c/ or
-# licences/, so c/radau5.c becomes <dest-dir>/radau5.c and c/sundials/src/cvode/cvode.c
-# becomes <dest-dir>/sundials/src/cvode/cvode.c. A directory stands for every file in it.
+# licences/, so c/radau5.c becomes <dest-dir>/radau5.c and c/sundials/src/cvodes/cvodes.c
+# becomes <dest-dir>/sundials/src/cvodes/cvodes.c. A directory stands for every file in it.
 # <dest-dir>/VENDORED records the commit and a sha256 per file, which the consumer's tests
 # check, so a vendored file can't be edited in place. VENDORED is rewritten on every run,
 # so always pass the full list. The commit must be clean and pushed.

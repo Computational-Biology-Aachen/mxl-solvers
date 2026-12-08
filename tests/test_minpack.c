@@ -257,7 +257,7 @@ static int bc_fcn(void *p, int m, int n, const double *x, double *fvec, double *
 }
 
 static int bc_run(int bounded, double *x, double *fvec, int *nfev) {
-    double fjac[6], diag[2], qtf[2], wa1[2], wa2[2], wa3[2], wa4[3], wab[6];
+    double fjac[6], diag[2] = {1.0, 1.0}, qtf[2], wa1[2], wa2[2], wa3[2], wa4[3], wab[6]; /* mode 2: diag is input */
     int ipvt[2], njev = 0;
     if (!bounded) {
         return lmder(bc_fcn, NULL, 3, 2, x, fvec, fjac, 3, 1e-12, 1e-12, 0., 1000, diag, 2, 100., 0, nfev, &njev,

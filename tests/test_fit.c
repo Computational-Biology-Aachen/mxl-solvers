@@ -846,6 +846,32 @@ static void test_prior_hard_box(void) {
           fabs(p_later - p_first) / p_first, 0.0);
 }
 
+/* From q = 1e-40 on a log-fitted column (x = ln q = -92) a Normal prior on q itself (identity
+ * transform) asks for a step of ~1e43 in x. lmder's first trust region (factor 10 times |x|)
+ * reaches x ~ +830, where exp(x) overflows: such trial points are infeasible and rejected (every
+ * residual P, never NaN), and the fit still reaches q = 5. */
+static void test_prior_huge_log_step(void) {
+    set_one_prior(1, 0, 5.0, 5.0, 1e-3, 1.0);
+    jacobian_set_progress_fn((intptr_t)record_progress);
+    prog_n = 0;
+    kq_fail = 0;
+    int rc = init_kq(0.7, 1e-40, 1, 1.0, 6, 1);
+    int info = rc == 0 ? run(jacobian_chunk) : -1;
+    double out[2];
+    jacobian_get_params(out);
+    jacobian_set_progress_fn(0);
+    jacobian_free();
+    int n_infeasible = 0, finite = 1;
+    for (int i = 0; i < prog_n; i++) {
+        if (!isfinite(prog_norm[i])) finite = 0;
+        /* m = 7 rows all at P >= 1e5 */
+        if (prog_norm[i] >= 1e5 * sqrt(7.0) * (1 - 1e-12)) n_infeasible++;
+    }
+    check_rc("huge log-space trial steps are rejected", rc == 0 && n_infeasible > 0 && finite, n_infeasible);
+    check("  ... and the fit reaches the prior's loc", rc == 0 && info >= 1 && info <= 4, fabs(out[1] - 5.0) / 5.0,
+          1e-6);
+}
+
 /* Prior rows count towards m >= n; the pending table goes with the next init, valid or not */
 static void test_prior_table_lifecycle(void) {
     set_one_prior(1, 0, 1.0, 1.0, 1.0, 1.0);
@@ -912,6 +938,7 @@ int main(void) {
     test_prior_jacobian();
     test_prior_hard_box();
     test_prior_table_lifecycle();
+    test_prior_huge_log_step();
     test_vjp_time_course("adjoint vjp radau5 time course", SOLVER_RADAU5);
     test_vjp_time_course("adjoint vjp lsoda time course", SOLVER_LSODA);
     test_vjp_time_course("adjoint vjp dopri5 time course", SOLVER_DOPRI5);

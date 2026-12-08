@@ -29,6 +29,7 @@ double jacobian_get_residual_norm(void);
 void jacobian_free(void);
 void jacobian_set_plain_fn(intptr_t fn);
 void jacobian_set_augmented_fn(intptr_t fn);
+void jacobian_set_cancel_fn(intptr_t fn);
 void set_forward_model_fn(intptr_t fn);
 void set_adjoint_fn(intptr_t fn);
 int adjoint_vjp(int n_y, double *y0, int n_pars, double *pars, int n_theta, int *theta_idx,
@@ -555,6 +556,94 @@ static void test_time_course(const char *name, int lmder, int solver, int log_sp
     else fit_free();
 }
 
+/* Cancels at its `cancel_at`-th poll (one poll per evaluation, see jacobian_set_cancel_fn) */
+static int cancel_polls, cancel_at;
+static int cancel_after(void) { return ++cancel_polls >= cancel_at; }
+/* The parameter of the last evaluation, and whether it was a residual (1) or a Jacobian (2) */
+static double last_k;
+static int last_kind;
+static void decay_recording(int n, double t, double *y, double *dy, double *p) {
+    last_k = p[0];
+    last_kind = 1;
+    decay(n, t, y, dy, p);
+}
+static void decay_aug_recording(int n, double t, double *y, double *dy, double *p) {
+    last_k = p[0];
+    last_kind = 2;
+    decay_aug(n, t, y, dy, p);
+}
+
+/* jacobian_init on x' = -k x from k0, with the cancel function polling */
+static int init_cancelled_decay(double k0) {
+    double t[6], data[6], y0[1] = {2.0}, pars[1] = {k0}, scale[1] = {1.0}, seg_t_end[1] = {3.0};
+    for (int j = 0; j < 6; j++) {
+        t[j] = 0.5 * (j + 1);
+        data[j] = 2.0 * exp(-0.7 * t[j]);
+    }
+    int theta[1] = {0}, logf[1] = {0}, kind[1] = {TARGET_STATE}, idx[1] = {0};
+    int exp_kind[1] = {EXP_TIME_COURSE}, n_seg[1] = {1}, n_pts[1] = {6};
+    jacobian_set_plain_fn((intptr_t)decay_recording);
+    jacobian_set_augmented_fn((intptr_t)decay_aug_recording);
+    jacobian_set_cancel_fn((intptr_t)cancel_after);
+    return jacobian_init(1, y0, 1, pars, 1, theta, logf, 1, kind, idx, scale, 0, NULL, 1, exp_kind,
+                         n_seg, n_pts, 1, seg_t_end, NULL, 6, t, data, 0, SOLVER_RADAU5, 1e-10,
+                         1e-12, 1e-10, 1e6, -1.0, 0);
+}
+
+/* The residual norm jacobian_init evaluates at k */
+static double residual_norm_at(double k) {
+    cancel_polls = 0;
+    cancel_at = 1 << 30;
+    int rc = init_cancelled_decay(k);
+    double norm = rc == 0 ? jacobian_get_residual_norm() : NAN;
+    jacobian_free();
+    return norm;
+}
+
+static void test_cancel(void) {
+    /* Polls: jacobian_init's residual (1), lmder's first residual (2), its Jacobian (3), the first
+     * trial point (4). Cancelling at the trial keeps the start. */
+    cancel_polls = 0;
+    cancel_at = 4;
+    int rc = init_cancelled_decay(1.5);
+    int info = rc == 0 ? jacobian_chunk(100) : 0;
+    double out[1];
+    jacobian_get_params(out);
+    check_rc("lmder cancelled at a trial point", rc == 0 && info == -3 && cancel_polls == 4, info);
+    check("  ... keeps the last accepted point", rc == 0 && last_kind == 1 && last_k != 1.5,
+          fabs(out[0] - 1.5), 0.0);
+    jacobian_free();
+
+    /* Later, a few steps in: at a Jacobian (at x) or a trial point (rejected ones shift the
+     * order, so the kind is recorded) */
+    int kinds = 0;
+    for (int at = 8; at <= 11; at++) {
+        cancel_polls = 0;
+        cancel_at = at;
+        rc = init_cancelled_decay(1.5);
+        info = rc == 0 ? jacobian_chunk(100) : 0;
+        jacobian_get_params(out);
+        double norm = jacobian_get_residual_norm(), k = last_k;
+        int kind = last_kind;
+        kinds |= kind;
+        jacobian_free();
+        char name[64];
+        snprintf(name, sizeof name, "lmder cancelled at poll %d", at);
+        check_rc(name, rc == 0 && info == -3 && cancel_polls == at, info);
+        /* x is an accepted point: the norm reported belongs to it, and it improved on the start */
+        double at_out = residual_norm_at(out[0]);
+        check("  ... reports the norm of its parameters", norm < residual_norm_at(1.5),
+              fabs(norm - at_out) / at_out, 1e-12);
+        if (kind == 1) check("  ... not the cancelled trial point", out[0] != k, 0.0, 0.0);
+        else check("  ... the point of the cancelled Jacobian", 1, fabs(out[0] - k), 0.0);
+    }
+    check_rc("  ... at both kinds of evaluation", kinds == 3, kinds);
+
+    /* Unregistered, the fit runs to convergence */
+    jacobian_set_cancel_fn(0);
+    test_time_course("lmder after unregistering the cancel fn", 1, SOLVER_RADAU5, 0);
+}
+
 static void test_steady_state(void) {
     /* Steady state of A (target 0) and B (target 1) for kf = 2, kr = 1 */
     double y0[2] = {1.0, 0.0}, pars[2] = {1.0, 2.0}, scale[2] = {1.0, 1.0};
@@ -583,6 +672,7 @@ int main(void) {
     test_time_course("lmdif radau5 time course (log)", 0, SOLVER_RADAU5, 1);
     test_time_course("lmdif lsoda time course (log)", 0, SOLVER_LSODA, 1);
     test_steady_state();
+    test_cancel();
     test_vjp_time_course("adjoint vjp radau5 time course", SOLVER_RADAU5);
     test_vjp_time_course("adjoint vjp lsoda time course", SOLVER_LSODA);
     test_vjp_time_course("adjoint vjp dopri5 time course", SOLVER_DOPRI5);

@@ -15,7 +15,7 @@ The C ODE solvers and fit drivers shared by [MxlPy](https://github.com/Computati
 | `c/fit_wrapper.c`, `c/jacobian_wrapper.c`, `c/adjoint_wrapper.c` | Fit drivers: Levenberg-Marquardt with finite differences (`lmdif`) or forward sensitivities (`lmder`, an augmented system of states and sensitivities), and Adam over the continuous adjoint; `adjoint_vjp`, one adjoint gradient (vector-Jacobian product) for MxlPy's fits | Written for mxlweb-core and MxlPy | `LICENSE` |
 | `c/discrete_adjoint.{c,h}`, `c/nordsieck_tape.h` | Discrete (discretise-then-optimise) adjoint gradients: a forward solve with RADAU5, LSODA or CVODE (BDF / Adams) that records every step (RADAU5's stages, the Nordsieck solvers' operations on their history array), then any number of backward passes over it, exact for the computed solution with frozen step sizes; `da_replay` re-solves the recorded steps for gradient checks | Written for MxlPy | `LICENSE` |
 | `c/finite_jacobian.h` | `finite_jacobian`: a compiled Jacobian whose non-finite columns (e.g. a symbolic derivative at an `exp` overflow) are replaced by central differences of the model (one-sided ones where those leave the domain, e.g. `sqrt` at 0); the discrete adjoint and mxlpy-native's solvers call Jacobians through it | Written for MxlPy | `LICENSE` |
-| `c/minpack/` | `lmdif`, `lmder` and their helpers | [cminpack](https://github.com/devernay/cminpack) | `c/minpack/COPYRIGHT.txt` |
+| `c/minpack/` | `lmdif`, `lmder`, `lmder_bc` (bounds on the variables) and their helpers | [cminpack](https://github.com/devernay/cminpack) at commit `8e47b67daa` (merge of devernay/cminpack#211, 2026-12-03; unreleased, after v1.3.16), `src/` and `include/cminpack.h` unchanged | `c/minpack/COPYRIGHT.txt` |
 | `c/blaslapack_declarations.h`, `c/mxs_lapack.c` | The four LAPACK routines `lsoda.c` calls (`dgetrf`/`dgetrs`/`dgbtrf`/`dgbtrs`), unblocked | Written here; replaces SciPy's header of the same name so `lsoda.c` builds without BLAS | `LICENSE` |
 
 `fortran/` keeps the Hairer originals and their example drivers (`dr_*.f`).
@@ -33,7 +33,6 @@ These files aren't plain upstream code any more. Don't regenerate or replace the
   - `vmnorm` returns NaN if any component is NaN. It used `fmax`, which drops a NaN operand, so a non-finite state passed the convergence and error tests as if it were exact, and LSODA returned success with NaN or Inf.
   - The local error test is written so that a NaN estimate fails it.
   - `lsoda_intdy` exposes LSODA's interpolant, for `run_lsoda`'s output grid.
-- `minpack/fdjac2.c`: x is restored before returning when the function aborts during the finite-difference Jacobian. This is cminpack's own later fix (devernay/cminpack#89).
 
 
 ## SUNDIALS

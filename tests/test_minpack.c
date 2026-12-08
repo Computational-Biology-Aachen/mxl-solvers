@@ -1,4 +1,4 @@
-/* cminpack's own tests against our c/minpack (lmdif, lmder), plus regression tests for bugs fixed
+/* cminpack's own tests against our c/minpack (lmdif, lmder, lmder_bc), plus regression tests for bugs fixed
  * upstream:
  *   - The Moré–Garbow–Hillstrom suite: cminpack's lmddrv/lmfdrv loop over tests/cminpack/ssq.data,
  *     compared with the final residual norms of its lmddrvc.ref / lmfdrvc.ref like cminpack's
@@ -6,6 +6,9 @@
  *   - tlmdifc / tlmderc: the 15-point rational fit from cminpack's examples.
  *   - tissue76: lmpar must not divide 0/0 when the step shrinks to zero (cminpack issue #76).
  *   - fdjac2 must restore x when the function aborts during the Jacobian (cminpack #89).
+ *   - lmder_bc (cminpack #211): infinite bounds give lmder's result bit for bit, a minimum
+ *     outside the box ends on the bound without evaluating outside it, and a start outside the
+ *     box returns 0 without calling the function.
  * Run from the repository root (`make test`), which the data paths are relative to. */
 #include <math.h>
 #include <stdio.h>
@@ -232,12 +235,75 @@ static void fdjac2_restores_x(void) {
           info == -7 && x[0] == 3 && x[1] == 4, "x[1] %.17g", x[1]);
 }
 
+/* ------------------------------------------------------------------ */
+/* lmder_bc                                                            */
+/* ------------------------------------------------------------------ */
+/* r = (x0 - 1, 10 (x1 - x0^2), x0 + x1 - 3): Rosenbrock plus a pull towards x0 + x1 = 3. */
+static double bc_lb[2], bc_ub[2];
+static int bc_outside;
+static int bc_fcn(void *p, int m, int n, const double *x, double *fvec, double *fjac, int ldfjac, int iflag) {
+    (void)p; (void)m; (void)n;
+    for (int j = 0; j < 2; j++) bc_outside += x[j] < bc_lb[j] || x[j] > bc_ub[j];
+    if (iflag == 1) {
+        fvec[0] = x[0] - 1.0;
+        fvec[1] = 10.0 * (x[1] - x[0] * x[0]);
+        fvec[2] = x[0] + x[1] - 3.0;
+    } else if (iflag == 2) {
+        fjac[0] = 1.0; fjac[ldfjac] = 0.0;
+        fjac[1] = -20.0 * x[0]; fjac[1 + ldfjac] = 10.0;
+        fjac[2] = 1.0; fjac[2 + ldfjac] = 1.0;
+    }
+    return 0;
+}
+
+static int bc_run(int bounded, double *x, double *fvec, int *nfev) {
+    double fjac[6], diag[2], qtf[2], wa1[2], wa2[2], wa3[2], wa4[3], wab[6];
+    int ipvt[2], njev = 0;
+    if (!bounded) {
+        return lmder(bc_fcn, NULL, 3, 2, x, fvec, fjac, 3, 1e-12, 1e-12, 0., 1000, diag, 2, 100., 0, nfev, &njev,
+                     ipvt, qtf, wa1, wa2, wa3, wa4);
+    }
+    return lmder_bc(bc_fcn, NULL, 3, 2, x, bc_lb, bc_ub, fvec, fjac, 3, 1e-12, 1e-12, 0., 1000, diag, 2, 100., 0,
+                    nfev, &njev, ipvt, qtf, wa1, wa2, wa3, wa4, wab);
+}
+
+static void lmder_bounds(void) {
+    double x[2], y[2], fvec[3], gvec[3];
+    int nfev = 0, nfev_bc = 0;
+    /* infinite bounds: lmder exactly */
+    bc_lb[0] = bc_lb[1] = -HUGE_VAL;
+    bc_ub[0] = bc_ub[1] = HUGE_VAL;
+    x[0] = y[0] = -1.2;
+    x[1] = y[1] = 1.0;
+    int info = bc_run(0, x, fvec, &nfev), info_bc = bc_run(1, y, gvec, &nfev_bc);
+    check("lmder_bc, infinite bounds: same info, nfev and x as lmder (bit for bit)",
+          info == info_bc && nfev == nfev_bc && x[0] == y[0] && x[1] == y[1], "x0 %.17g", y[0]);
+    /* x1 <= 1.2: the unconstrained minimum (x1 ~ 1.5) is outside, the bounded one on x1 = 1.2 */
+    bc_ub[1] = 1.2;
+    bc_outside = 0;
+    y[0] = -1.2;
+    y[1] = 1.0;
+    info_bc = bc_run(1, y, gvec, &nfev_bc);
+    check("lmder_bc, x1 <= 1.2: converges with x1 on the bound", info_bc >= 1 && info_bc <= 4 && y[1] == 1.2,
+          "x1 %.17g", y[1]);
+    check("lmder_bc, x1 <= 1.2: never evaluates outside the box", bc_outside == 0, "outside %g", bc_outside);
+    /* a start outside the box: 0, the function never called */
+    bc_outside = 0;
+    y[0] = 0.0;
+    y[1] = 2.0;
+    nfev_bc = -1;
+    info_bc = bc_run(1, y, gvec, &nfev_bc);
+    check("lmder_bc, start outside the box: info 0, no evaluation", info_bc == 0 && nfev_bc == 0 && bc_outside == 0,
+          "info %g", info_bc);
+}
+
 int main(void) {
     mgh(1);
     mgh(0);
     rational_fit();
     issue76();
     fdjac2_restores_x();
+    lmder_bounds();
     printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

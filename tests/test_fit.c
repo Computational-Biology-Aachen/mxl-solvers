@@ -371,11 +371,14 @@ static void test_zero_residual_start(void) {
 }
 
 /* NonlinearSolveBase nonfinite_objective: a derived target that is NaN for part of the parameter
- * range must give a finite (penalised) residual, never NaN. d = sqrt(k - 1) x. */
+ * range fails the evaluation (MxlPy #296: a rejected step, never a NaN residual or a penalty
+ * plateau); at the start it is an init error naming the experiment. d = sqrt(k - 1) x. */
 static void sqrt_derived(int n, double t, double *y, double *out, double *p) {
     (void)n; (void)t;
     out[0] = sqrt(p[0] - 1.0) * y[0];
 }
+int fit_failed_experiment(void);
+int jacobian_failed_experiment(void);
 static void test_nonfinite_residual(void) {
     int one[1] = {0};
     double t[3] = {0.5, 1, 1.5}, data[3] = {1, 1, 1}, y0[1] = {2.0}, pars[1] = {0.5}; /* k < 1 */
@@ -386,11 +389,84 @@ static void test_nonfinite_residual(void) {
     set_derived_fn((intptr_t)sqrt_derived);
     int rc = fit_init(1, y0, 1, pars, 1, one, logf, 1, kind, idx, sc, 0, NULL, 1, exp_kind, n_seg, n_pts, 1,
                       seg_t_end, NULL, 3, t, data, 1, SOLVER_RADAU5, 1e-8, 1e-10, 1e-10, 1e6, -1.0, 0);
-    double r = fit_get_residual_norm();
-    printf("%-40s %s  (residual %.3g)\n", "NaN derived target -> finite penalty", rc == 0 && isfinite(r) && r > 100 ? "ok  " : "FAIL", r);
-    if (!(rc == 0 && isfinite(r) && r > 100)) failures++;
+    check_rc("NaN derived target at the start -> -9", rc == -9 && fit_failed_experiment() == 0, rc);
     fit_free();
     set_derived_fn((intptr_t)0);
+}
+
+/* A model that fails (its RHS non-finite) for k < 0.95, data from k = 1, fitted from k = 3 in
+ * log space: trial steps into the failing region are rejected and the fit still finds k = 1. */
+static int fails_seen = 0;
+static void decay_fails_low(int n, double t, double *y, double *dy, double *p) {
+    (void)n; (void)t;
+    if (p[0] < 0.95) {
+        fails_seen++;
+        dy[0] = NAN;
+        return;
+    }
+    dy[0] = -p[0] * y[0];
+}
+static void decay_fails_low_aug(int n, double t, double *y, double *dy, double *p) {
+    (void)n; (void)t;
+    if (p[0] < 0.95) {
+        dy[0] = dy[1] = NAN;
+        return;
+    }
+    dy[0] = -p[0] * y[0];
+    dy[1] = -p[0] * y[1] - y[0];
+}
+static void test_rejected_steps(int lmder) {
+    int one[1] = {0};
+    double t[6] = {0.5, 1, 2, 3, 4, 5}, data[6], y0[1] = {2.0}, pars[1] = {3.0};
+    double sc[1] = {1.0}, seg_t_end[1] = {5.0};
+    int logf[1] = {1}, kind[1] = {TARGET_STATE}, idx[1] = {0};
+    int exp_kind[1] = {EXP_TIME_COURSE}, n_seg[1] = {1}, n_pts[1] = {6};
+    for (int j = 0; j < 6; j++) data[j] = 2.0 * exp(-1.0 * t[j]);
+    fails_seen = 0;
+    double out[1] = {0};
+    int info;
+    if (lmder) {
+        jacobian_set_plain_fn((intptr_t)decay_fails_low);
+        jacobian_set_augmented_fn((intptr_t)decay_fails_low_aug);
+        jacobian_init(1, y0, 1, pars, 1, one, logf, 1, kind, idx, sc, 0, NULL, 1, exp_kind, n_seg, n_pts, 1,
+                      seg_t_end, NULL, 6, t, data, 0, SOLVER_RADAU5, 1e-10, 1e-12, 1e-10, 1e6, -1.0, 0);
+        info = run(jacobian_chunk);
+        jacobian_get_params(out);
+        jacobian_free();
+    } else {
+        set_model_fn((intptr_t)decay_fails_low);
+        fit_init(1, y0, 1, pars, 1, one, logf, 1, kind, idx, sc, 0, NULL, 1, exp_kind, n_seg, n_pts, 1,
+                 seg_t_end, NULL, 6, t, data, 0, SOLVER_RADAU5, 1e-10, 1e-12, 1e-10, 1e6, -1.0, 0);
+        info = run(fit_chunk);
+        fit_get_params(out);
+        fit_free();
+    }
+    printf("  (%d failing RHS evaluations seen)\n", fails_seen);
+    check(lmder ? "lmder rejects failing steps, finds k" : "lmdif rejects failing steps, finds k",
+          info >= 1 && info <= 4, fabs(out[0] - 1.0), 1e-6);
+}
+
+/* EXP_MAX_REJECTED failed evaluations in a row stop with EXP_EVAL_FAILED; a feasible one in
+ * between resets the count and raises the infeasible value above its residuals. */
+static void test_rejection_cap(void) {
+    ExpRejection r;
+    exp_rejection_init(&r);
+    double f[2] = {3.0, -4.0};
+    int rc = exp_rejection_apply(&r, 2, f, -1, 0);
+    int ok = rc == 0 && r.infeasible_value == 1e5 && f[0] == 3.0;
+    f[0] = 1e3;
+    exp_rejection_apply(&r, 2, f, -1, 0);
+    ok &= r.infeasible_value == 1e6;
+    for (int k = 0; k < EXP_MAX_REJECTED - 1; k++) ok &= exp_rejection_apply(&r, 2, f, 2, 0) == 0;
+    ok &= f[0] == 1e6 && f[1] == 1e6 && r.failed_exp == 2;
+    f[0] = f[1] = 1.0;
+    ok &= exp_rejection_apply(&r, 2, f, -1, 0) == 0 && r.consecutive == 0; /* reset */
+    for (int k = 0; k < EXP_MAX_REJECTED - 1; k++) exp_rejection_apply(&r, 2, f, 0, 0);
+    ok &= exp_rejection_apply(&r, 2, f, 0, 0) == EXP_EVAL_FAILED;
+    /* an infeasible prior row is rejected without counting */
+    exp_rejection_init(&r);
+    for (int k = 0; k < 3 * EXP_MAX_REJECTED; k++) ok &= exp_rejection_apply(&r, 2, f, -1, 1) == 0;
+    check_rc("rejected steps: cap, reset, prior rows uncounted", ok, 0);
 }
 
 /* optimistix: a non-finite gradient must stop Adam without corrupting its parameters. */
@@ -798,9 +874,15 @@ static void test_prior_hard_box(void) {
         jacobian_set_progress_fn((intptr_t)record_progress);
         prog_n = 0;
         kq_max_q = 0.0;
-        /* The init evaluation fails (penalty rows of 1e3) */
+        /* The init evaluation fails: an error naming the experiment (MxlPy #296) */
         kq_fail = fail_first;
         int rc = init_kq(1.5, 0.5, 0, 1.0, 6, 1);
+        if (fail_first) {
+            kq_fail = 0;
+            jacobian_set_progress_fn(0);
+            check_rc("hard box: a failed start solve -> -9", rc == -9 && jacobian_failed_experiment() == 0, rc);
+            continue;
+        }
         int info = rc == 0 ? run(jacobian_chunk) : -1;
         double out[2];
         jacobian_get_params(out);
@@ -843,8 +925,8 @@ static void test_prior_hard_box(void) {
 
 /* A LogNormal-like row on q (ln q, loc ln 1e-6) asks for Gauss-Newton steps of -13 q and more: q
  * <= 0 is infeasible under the logarithm. An infeasible trial point has every residual at one
- * value P (norm sqrt(m) P), at least 1e5, not inflated by the penalty rows of a failed solve;
- * with large residuals P = 1e3 max|r| of the start, kept across chunks. */
+ * value P (norm sqrt(m) P), at least 1e5; with large residuals P = 1e3 max|r| of the start,
+ * kept across chunks. */
 static void test_prior_infeasible_value(void) {
     const int m = 6 + 1;
     const double loc = log(1e-6);
@@ -854,6 +936,12 @@ static void test_prior_infeasible_value(void) {
         prog_n = 0;
         kq_fail = fail_first;
         int rc = init_kq(1.5, 0.5, 0, 1.0, 6, 1);
+        if (fail_first) {
+            kq_fail = 0;
+            jacobian_set_progress_fn(0);
+            check_rc("prior: a failed start solve -> -9", rc == -9, rc);
+            continue;
+        }
         int info = rc == 0 ? run(jacobian_chunk) : -1;
         jacobian_free();
         jacobian_set_progress_fn(0);
@@ -1021,6 +1109,9 @@ int main(void) {
     test_jacobian_vs_closed_form(SOLVER_CVODE_BDF, "jacobian = closed form, cvode bdf (CVODES)");
     test_jacobian_vs_closed_form(SOLVER_CVODE_ADAMS, "jacobian = closed form, cvode adams (CVODES)");
     test_cancel();
+    test_rejected_steps(0);
+    test_rejected_steps(1);
+    test_rejection_cap();
     test_prior_jacobian();
     test_prior_hard_box();
     test_prior_infeasible_value();

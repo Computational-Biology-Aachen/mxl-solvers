@@ -4,9 +4,10 @@
 #   scripts/vendor.sh <dest-dir> <file-or-dir>...
 #   e.g. scripts/vendor.sh ../../pkg-py/mxlpy-native/c/vendor c/radau5.c c/sundials licences/HAIRER-LICENCE.txt
 #
-# Files are given relative to this repo. They land in <dest-dir> at their path below c/ or
-# licences/, so c/radau5.c becomes <dest-dir>/radau5.c and c/sundials/src/cvodes/cvodes.c
-# becomes <dest-dir>/sundials/src/cvodes/cvodes.c. A directory stands for every file in it.
+# Files are given relative to this repo. They land in <dest-dir> at their path below c/,
+# licences/ or tests/, so c/radau5.c becomes <dest-dir>/radau5.c, c/sundials/src/cvodes/cvodes.c
+# becomes <dest-dir>/sundials/src/cvodes/cvodes.c and tests/conformance/decay_values.json (the
+# op-tree conformance vectors) becomes <dest-dir>/conformance/decay_values.json. A directory stands for every file in it.
 # <dest-dir>/VENDORED records the commit and a sha256 per file, which the consumer's tests
 # check, so a vendored file can't be edited in place. VENDORED is rewritten on every run,
 # so always pass the full list. The commit must be clean and pushed.
@@ -44,6 +45,7 @@ manifest="$dest/VENDORED"
 for f in "${files[@]}"; do
     name=${f#c/}
     name=${name#licences/}
+    name=${name#tests/}
     mkdir -p "$(dirname "$dest/$name")"
     cp "$root/$f" "$dest/$name"
     echo "$(sha256sum "$dest/$name" | cut -d' ' -f1)  $name" >> "$manifest"

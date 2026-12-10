@@ -390,8 +390,8 @@ static void run_vector(const char *path) {
 /* Op-tree fits (jacobian_init_tree, fit_tree.c)                        */
 /* ------------------------------------------------------------------ */
 int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
-                       int *op_start, int *op_count, int n_ops, int *op_code, int *op_iarg,
-                       int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
+                       int *op_start, int *op_count, int n_ops, int *op_code, int *op_flags,
+                       int *op_tau, int *op_iarg, int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
                        double *root_x, double *root_p, int n_theta, double *theta0,
                        int *theta_idx, int *log_flags, int n_targets, int *target_kind,
                        int *target_index, double *target_scale, int *obs_off, int *obs_n,
@@ -497,7 +497,7 @@ static void test_tree_fit(void) {
   data[2 * 4 + 2 + 0] = as + (a0 - as) * exp(-(k + kr) * 1.0); /* node 3: A at 1 */
   data[2 * 4 + 2 + 1] = as + (a0 - as) * exp(-(k + kr) * 2.0); /* node 3: A at 2 */
   double theta0[1] = {0.3};
-  int rc = jacobian_init_tree(2, h, 4, parent, node_model, op_start, op_count, n_o, op_code,
+  int rc = jacobian_init_tree(2, h, 4, parent, node_model, op_start, op_count, n_o, op_code, NULL, NULL,
                               op_iarg, op_darg, n_i, iargs, n_d, dargs, root_x, root_p, 1, theta0,
                               theta_idx, log_flags, 2, target_kind, target_index, target_scale,
                               obs_off, obs_n, 6, data, SOLVER_RADAU5, 1e-10, 1e-12, -1.0, 0);
@@ -515,7 +515,7 @@ static void test_tree_fit(void) {
     for (int side = 0; side < 2; side++) {
       double t0[1] = {exp(side ? tl : th)};
       jacobian_free();
-      jacobian_init_tree(2, h, 4, parent, node_model, op_start, op_count, n_o, op_code, op_iarg,
+      jacobian_init_tree(2, h, 4, parent, node_model, op_start, op_count, n_o, op_code, NULL, NULL, op_iarg,
                          op_darg, n_i, iargs, n_d, dargs, root_x, root_p, 1, t0, theta_idx,
                          log_flags, 2, target_kind, target_index, target_scale, obs_off, obs_n,
                          6, data, SOLVER_RADAU5, 1e-10, 1e-12, -1.0, 0);
@@ -530,7 +530,7 @@ static void test_tree_fit(void) {
     printf("     (worst relative Jacobian error vs central differences %.2e)\n", worst);
     tree_fit_check("tree fit: Jacobian = central differences (1e-5)", worst < 1e-5);
     jacobian_free();
-    rc = jacobian_init_tree(2, h, 4, parent, node_model, op_start, op_count, n_o, op_code,
+    rc = jacobian_init_tree(2, h, 4, parent, node_model, op_start, op_count, n_o, op_code, NULL, NULL,
                             op_iarg, op_darg, n_i, iargs, n_d, dargs, root_x, root_p, 1, theta0,
                             theta_idx, log_flags, 2, target_kind, target_index, target_scale,
                             obs_off, obs_n, 6, data, SOLVER_RADAU5, 1e-10, 1e-12, -1.0, 0);
@@ -555,7 +555,7 @@ static void test_tree_fit(void) {
   double gx[1] = {0.0}, gp[1] = {1.0}, gdata[1] = {1.0}, gth[1] = {1.0}, gsc[1] = {1.0};
   int gti[1] = {0}, glog[1] = {0}, gkind[1] = {TARGET_STATE}, gtidx[1] = {0}, goff[1] = {0},
       gn[1] = {1};
-  rc = jacobian_init_tree(1, &hg, 1, g_parent, g_model, g_start, g_count, 3, g_code, g_iarg,
+  rc = jacobian_init_tree(1, &hg, 1, g_parent, g_model, g_start, g_count, 3, g_code, NULL, NULL, g_iarg,
                           g_darg, 5, g_iargs, 3, g_dargs, gx, gp, 1, gth, gti, glog, 1, gkind,
                           gtidx, gsc, goff, gn, 1, gdata, SOLVER_RADAU5, 1e-8, 1e-10, -1.0, 0);
   tree_fit_check("tree fit: a failing start condition -> -9, its node",

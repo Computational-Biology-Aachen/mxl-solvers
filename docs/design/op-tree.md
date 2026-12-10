@@ -49,7 +49,8 @@ single implementation behind native analysis runs and behind every C fit (`exp_w
 ## Fits
 
 A failed evaluation (a failed node, a non-finite model value) is a rejected step: its residuals
-are replaced by a value above every feasible one, so LM shrinks the trust region; 25 in a row
+are replaced by a value above every feasible one, so LM shrinks the trust region; 8 in a row (MINPACK's xtol test can stop it earlier with info 2, see
+`fit_experiments.h`)
 stop the fit with `EXP_EVAL_FAILED` (-4). A start that fails returns -9 and names the
 experiment. This replaces `EXP_PENALTY` (kept only for the adjoint path).
 

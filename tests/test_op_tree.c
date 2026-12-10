@@ -565,6 +565,76 @@ static void test_tree_fit(void) {
 
 static int cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
+/* Host experiments (jacobian_tree_host): one op-tree node (decay: x = x0, integrate to 1,
+ * observe x) and one host condition whose residual is 3 (θ - 0.7) with Jacobian 3. The fit
+ * finds k = 0.7; the host rows sit after the data rows with the log chain applied; a host
+ * condition failing at the start is experiment n_nodes + h. */
+int jacobian_tree_host(int n_host, int *host_m, intptr_t fn);
+static int g_host_calls, g_host_fail;
+static int host_fn(int exp, int n_theta, const double *theta, int want_jac, double *res,
+                   double *jac) {
+  g_host_calls++;
+  if (exp != 0 || n_theta != 1 || g_host_fail) return 1;
+  res[0] = 3.0 * (theta[0] - 0.7);
+  if (want_jac) jac[0] = 3.0;
+  return 0;
+}
+
+static void test_tree_fit_host(void) {
+  const double k = 0.7, x0 = 2.0;
+  const int dir0[1] = {0};
+  int h = handle_of("decay", 1, dir0);
+  int code[4] = {OT_SET, OT_RESTART, OT_INTEGRATE, OT_EMIT};
+  /* SET [pre, post = init, n_fp, n_fx, n_cp, n_cx, n_qp, n_qx = 1, x], INTEGRATE [1 point] */
+  int iargs[10] = {-1, 0, 0, 0, 0, 0, 0, 1, 0, 1};
+  int iarg[4] = {0, 9, 9, 9}, darg[4] = {0, 0, 0, 2};
+  double dargs[3] = {1.0, 1.0, NAN};
+  int start[1] = {0}, count[1] = {4}, parent[1] = {-1}, model[1] = {0};
+  double rx[1] = {4.0}, rp[3] = {0.3, x0, 0.0}, th0[1] = {0.3}, sc[1] = {1.0};
+  double data[1] = {x0 * exp(-k)};
+  int ti[1] = {0}, lg[1] = {1}, kind[1] = {TARGET_STATE}, tidx[1] = {0}, off[1] = {0}, n[1] = {1};
+  int host_m[1] = {1};
+#define INIT()                                                                                 \
+  jacobian_init_tree(1, &h, 1, parent, model, start, count, 4, code, NULL, NULL, iarg, darg, 10, \
+                     iargs, 3, dargs, rx, rp, 1, th0, ti, lg, 1, kind, tidx, sc, off, n, 1, data, \
+                     SOLVER_RADAU5, 1e-10, 1e-12, -1.0, 0)
+  g_host_fail = 0;
+  tree_fit_check("tree fit host: pending", jacobian_tree_host(1, host_m, (intptr_t)host_fn) == 0);
+  int rc = INIT();
+  tree_fit_check("tree fit host: init", rc == 0);
+  if (rc == 0) {
+    double J[2], pred[2];
+    jacobian_get_jacobian(J);
+    jacobian_get_predictions(pred);
+    tree_fit_check("tree fit host: Jacobian row 3 θ (log chain)", fabs(J[1] - 3.0 * 0.3) < 1e-12);
+    tree_fit_check("tree fit host: no model value", isnan(pred[1]) && isfinite(pred[0]));
+    int info = 5;
+    for (int c = 0; c < 100 && info == 5; c++) info = jacobian_chunk(20);
+    double out[1];
+    jacobian_get_params(out);
+    tree_fit_check("tree fit host: k = 0.7",
+                   info >= 1 && info <= 4 && fabs(out[0] - k) / k < 1e-6 && g_host_calls > 2);
+    jacobian_free();
+  }
+  /* consumed: the next session has no host rows */
+  rc = INIT();
+  {
+    double J[2] = {NAN, -1.0};
+    jacobian_get_jacobian(J);
+    tree_fit_check("tree fit host: consumed by init", rc == 0 && J[1] == -1.0);
+  }
+  jacobian_free();
+  g_host_fail = 1;
+  jacobian_tree_host(1, host_m, (intptr_t)host_fn);
+  rc = INIT();
+  tree_fit_check("tree fit host: a failing host condition at the start is experiment n_nodes + h",
+                 rc == -9 && jacobian_failed_experiment() == 1);
+  jacobian_free();
+#undef INIT
+  tree_fit_check("tree fit host: invalid", jacobian_tree_host(1, host_m, 0) == -3);
+  ot_model_remove(h);
+}
+
 int main(void) {
   const char *dir = "tests/conformance";
   DIR *d = opendir(dir);
@@ -589,6 +659,7 @@ int main(void) {
     free(files[i]);
   }
   test_tree_fit();
+  test_tree_fit_host();
   if (n == 0) {
     printf("FAIL no vectors\n");
     failures++;

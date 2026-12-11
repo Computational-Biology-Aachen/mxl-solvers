@@ -75,7 +75,10 @@ handles (one per structure) in the LM loop, with host experiments for what C can
 per-op slots (an adjoint tape flag, dτ/dθ offsets) are reserved for Phases 2 and 3 so they need
 no new ABI. Rejected: per-op host callbacks (a crossing per op), host-side coalescing of ops
 (diverges from the Python reference), a penalty plateau for failed evaluations (every
-reference tool rejects instead).
+reference tool rejects instead), and a model builder or code generation inside C (a third copy of
+the model semantics after Python and TS, and wasm has no compiler): every structure of a tree is
+known ahead of time, so hosts compile all structures and the maps between them before the call,
+and models made from results are built between calls (decided 2026-12-11).
 
 ## Testing
 

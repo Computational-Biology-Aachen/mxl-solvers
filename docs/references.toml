@@ -1,0 +1,261 @@
+# Reference sources for the DE-suite design (docs/DESIGN.md).
+#
+# scripts/fetch-references.sh downloads each entry's tarball (no git history) into
+# docs/references/<name>/ (gitignored) and writes the resolved commit of every entry to
+# docs/references.lock. Re-run it to refresh; pass names to fetch only some entries.
+#
+#   name   folder under docs/references/
+#   host   "github" or "gitlab"
+#   repo   owner/repo on that host
+#   paths  optional: keep only these subtrees (for huge repos)
+#   group  required | sciml | equinox | sundials | hairer | sysbio | control | gpu-ml | physics
+#   why    what we read it for
+#
+# Hairer's own site (unige.ch/~hairer) sits behind a JavaScript bot challenge, so scripts
+# can't download from it. The Fortran codes come from two mirrors that copy them unchanged:
+# ODEInterface.jl (adds the Julia wrappers) and cpmech/hwode (adds retard, sdirk4, the
+# example drivers and reference outputs). RADAR5 and GNI aren't mirrored there: download
+# them in a browser into docs/references/hairer-manual/ if needed.
+
+# --- SciML -------------------------------------------------------------------------
+# DiffEqBase, DiffEqDevTools, DelayDiffEq and StochasticDiffEq* were archived in 2026-05 and now
+# live in OrdinaryDiffEq.jl/lib/ (with every OrdinaryDiffEq* sublibrary).
+[[ref]]
+name = "OrdinaryDiffEq.jl"
+host = "github"
+repo = "SciML/OrdinaryDiffEq.jl"
+group = "sciml"
+why = "method families, caches, controllers (v7), Rosenbrock/FIRK/BDF/ESDIRK implementations"
+
+[[ref]]
+name = "SciMLBase.jl"
+host = "github"
+repo = "SciML/SciMLBase.jl"
+group = "sciml"
+why = "ODEFunction capability table (jac, jvp, vjp, paramjac, jac_prototype, colorvec, mass_matrix), problem types"
+
+[[ref]]
+name = "SciMLOperators.jl"
+host = "github"
+repo = "SciML/SciMLOperators.jl"
+group = "sciml"
+why = "matrix-free operator abstraction, W-operator construction"
+
+[[ref]]
+name = "SciMLSensitivity.jl"
+host = "github"
+repo = "SciML/SciMLSensitivity.jl"
+group = "sciml"
+why = "forward/adjoint sensitivity algorithms, checkpointing, event sensitivities"
+
+[[ref]]
+name = "NonlinearSolve.jl"
+host = "github"
+repo = "SciML/NonlinearSolve.jl"
+group = "sciml"
+why = "nonlinear solver interface, Newton variants, line search, trust region"
+
+[[ref]]
+name = "LinearSolve.jl"
+host = "github"
+repo = "SciML/LinearSolve.jl"
+group = "sciml"
+why = "linear solver interface, caching/refactorisation, Krylov + preconditioners"
+
+[[ref]]
+name = "DiffEqCallbacks.jl"
+host = "github"
+repo = "SciML/DiffEqCallbacks.jl"
+group = "sciml"
+why = "callback library (saving, manifold projection, domain, presets)"
+
+[[ref]]
+name = "DiffEqGPU.jl"
+host = "github"
+repo = "SciML/DiffEqGPU.jl"
+group = "sciml"
+why = "EnsembleGPUKernel vs EnsembleGPUArray, per-thread solvers"
+
+[[ref]]
+name = "SciMLBenchmarks.jl"
+host = "github"
+repo = "SciML/SciMLBenchmarks.jl"
+group = "sciml"
+why = "benchmark problems and the WPD protocol we must match"
+
+[[ref]]
+name = "Sundials.jl"
+host = "github"
+repo = "SciML/Sundials.jl"
+group = "sciml"
+why = "how SciML drives SUNDIALS (options mapping, tolerances)"
+
+[[ref]]
+name = "ODEInterfaceDiffEq.jl"
+host = "github"
+repo = "SciML/ODEInterfaceDiffEq.jl"
+group = "sciml"
+why = "how SciML drives the Hairer codes"
+
+[[ref]]
+name = "SparseMatrixColorings.jl"
+host = "github"
+repo = "JuliaDiff/SparseMatrixColorings.jl"
+group = "sciml"
+why = "colouring algorithms for coloured FD / AD Jacobians"
+
+[[ref]]
+name = "ModelingToolkit.jl"
+host = "github"
+repo = "SciML/ModelingToolkit.jl"
+group = "gpu-ml"
+why = "symbolic jac/sparsity codegen, index reduction, what a model compiler hands a solver"
+
+[[ref]]
+name = "DiffEqProblemLibrary.jl"
+host = "github"
+repo = "SciML/DiffEqProblemLibrary.jl"
+group = "sciml"
+why = "test problems (cross-check numerics-test-db)"
+
+# --- equinox family ------------------------------------------------------------------
+[[ref]]
+name = "diffrax"
+host = "github"
+repo = "patrick-kidger/diffrax"
+group = "equinox"
+why = "AbstractSolver step contract, controllers, adjoints (RecursiveCheckpointAdjoint), events"
+
+[[ref]]
+name = "optimistix"
+host = "github"
+repo = "patrick-kidger/optimistix"
+group = "equinox"
+why = "root finders used by implicit diffrax solvers"
+
+[[ref]]
+name = "lineax"
+host = "github"
+repo = "patrick-kidger/lineax"
+group = "equinox"
+why = "linear operators and solvers with structure tags"
+
+[[ref]]
+name = "equinox"
+host = "github"
+repo = "patrick-kidger/equinox"
+group = "equinox"
+why = "while-loop/checkpointing primitives under diffrax"
+
+# --- SUNDIALS ------------------------------------------------------------------------
+[[ref]]
+name = "sundials"
+host = "github"
+repo = "LLNL/sundials"
+group = "sundials"
+why = "CVODE(S), IDA(S), ARKODE (ERK/DIRK/IMEX/MRI), KINSOL; N_Vector/SUNMatrix/SUNLinSol/SUNNonlinSol"
+
+# --- Hairer (mirrors, see header) -------------------------------------------------------
+[[ref]]
+name = "ODEInterface.jl"
+host = "github"
+repo = "luchr/ODEInterface.jl"
+group = "hairer"
+why = "unchanged Hairer Fortran: dopri5, dop853, odex, radau5, radau, rodas, seulex (+ bvp codes)"
+
+[[ref]]
+name = "hwode"
+host = "github"
+repo = "cpmech/hwode"
+group = "hairer"
+why = "unchanged Hairer Fortran incl. retard, sdirk4, decsol; example drivers and reference outputs"
+
+# --- Downstream: systems biology ---------------------------------------------------------
+[[ref]]
+name = "AMICI"
+host = "github"
+repo = "AMICI-dev/AMICI"
+group = "sysbio"
+why = "SBML -> CVODES/IDAS, forward + adjoint sensitivities, event sensitivities, steady states"
+
+[[ref]]
+name = "roadrunner"
+host = "github"
+repo = "sys-bio/roadrunner"
+group = "sysbio"
+why = "SBML JIT + CVODE, steady-state solvers, integrator option surface"
+
+[[ref]]
+name = "COPASI"
+host = "github"
+repo = "copasi/COPASI"
+group = "sysbio"
+why = "LSODA/RADAU5 use, hybrid stochastic-deterministic, sensitivities, steady state"
+
+[[ref]]
+name = "dynamic-fba"
+host = "gitlab"
+repo = "davidtourigny/dynamic-fba"
+group = "sysbio"
+why = "dFBA: LP inside the RHS, basis changes as events (IDA + GLPK)"
+
+# --- Downstream: optimal control / OED -------------------------------------------------
+[[ref]]
+name = "casadi"
+host = "github"
+repo = "casadi/casadi"
+group = "control"
+why = "integrator plugins with forward/adjoint sensitivities, collocation, sparsity-aware AD"
+
+[[ref]]
+name = "acados"
+host = "github"
+repo = "acados/acados"
+group = "control"
+why = "tiny-problem NMPC integrators (ERK/IRK with sensitivities), zero-alloc, BLASFEO"
+
+[[ref]]
+name = "petsc"
+host = "gitlab"
+repo = "petsc/petsc"
+paths = ["src/ts", "src/ksp/ksp/interface", "src/snes/interface", "include"]
+group = "control"
+why = "TS: large-scale IMEX/ARK/Rosenbrock-W/BDF, TSAdjoint, GPU vectors"
+
+# --- Downstream: batched / GPU / ML ------------------------------------------------------
+[[ref]]
+name = "torchode"
+host = "github"
+repo = "martenlienen/torchode"
+group = "gpu-ml"
+why = "batched solving with per-sample step sizes on GPU"
+
+[[ref]]
+name = "torchdiffeq"
+host = "github"
+repo = "rtqichen/torchdiffeq"
+group = "gpu-ml"
+why = "neural-ODE adjoint interface, event handling"
+
+# --- Downstream: physics / engineering ---------------------------------------------------
+[[ref]]
+name = "cantera"
+host = "github"
+repo = "Cantera/cantera"
+group = "physics"
+why = "stiff sparse chemistry with CVODES, preconditioned Newton, sensitivities"
+
+[[ref]]
+name = "Chaste"
+host = "github"
+repo = "Chaste/Chaste"
+paths = ["heart/src/odes", "ode", "global/src"]
+group = "physics"
+why = "many small cell ODEs per mesh node (batch use), CVODE wrappers, generated ODE code"
+
+[[ref]]
+name = "Assimulo"
+host = "github"
+repo = "modelon-community/Assimulo"
+group = "physics"
+why = "unified Python front end over SUNDIALS/Hairer/ODEPACK, events, DAEs (FMI use)"

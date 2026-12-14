@@ -684,6 +684,120 @@ static void test_tree_fit(void) {
   ot_model_remove(hg);
 }
 
+/* A fit across an edit inside one stage chain (SWITCH), θ = k (log), data made at k = 0.7:
+ *   decay   x = x0, integrate to 1, emit [1]                    (row 0: x)
+ *   switch  -> isomer (y = 0 and r = 0.25 added, x / k / x0 kept, a dropped)
+ *   isomer  integrate 1 more, emit [0.5, 1]                     (rows 1, 2: x, y)
+ * Each row is read in its op's model: y doesn't exist in row 0's. */
+static void test_tree_fit_switch(void) {
+  const double k = 0.7, x0 = 2.0, r = 0.25;
+  const int dir_decay[1] = {0}, dir_iso[1] = {1}; /* k in each */
+  int h[2] = {handle_of("decay", 1, dir_decay), handle_of("isomer", 1, dir_iso)};
+  int op_code[8] = {OT_SET,    OT_RESTART, OT_INTEGRATE, OT_EMIT,
+                    OT_SWITCH, OT_RESTART, OT_INTEGRATE, OT_EMIT};
+  /* SET [pre, post = init, n_fp, n_fx, n_cp, n_cx, n_qp, n_qx = 1, x]; INTEGRATE [1];
+   * SWITCH [isomer, src_x (y added, x), src_p (r added, k, x0)]; INTEGRATE [2] */
+  int iargs[17] = {-1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, -1, 0, -1, 0, 1, 2};
+  int op_iarg[8] = {0, 9, 9, 10, 10, 16, 16, 17};
+  /* INTEGRATE to 1 at [1]; EMIT; SWITCH defaults y, r and their dp/dθ rows; INTEGRATE to 1
+   * at [0.5, 1]; EMIT */
+  double dargs[11] = {1.0, 1.0, NAN, 0.0, r, 0.0, 0.0, 1.0, 0.5, 1.0, NAN};
+  int op_darg[8] = {0, 0, 0, 2, 3, 7, 7, 10};
+  int parent[1] = {-1}, node_model[1] = {0}, op_start[1] = {0}, op_count[1] = {8};
+  double root_x[1] = {4.0}, root_p[3] = {0.3, x0, 0.0}, theta0[1] = {0.3};
+  int theta_idx[2] = {0, 1}, log_flags[1] = {1};
+  /* targets x, y, z: x in both models, y in isomer only, z in neither */
+  int kind[3] = {TARGET_STATE, TARGET_STATE, TARGET_STATE};
+  int index2[4] = {0, -1, 1, 0}, index3[6] = {0, -1, -1, 1, 0, -1}; /* [model][target] */
+  double scale[3] = {1.0, 1.0, 1.0};
+  int obs_off[1] = {0}, obs_n[1] = {3};
+  /* data, target-major: x at 1, 1.5, 2; y at 1.5, 2 */
+  const double x1 = x0 * exp(-k), yss = x1 * k / (k + r);
+  double data[9];
+  for (int i = 0; i < 9; i++) data[i] = NAN;
+  data[0] = x1;
+  for (int j = 1; j < 3; j++) {
+    const double y = yss * (1 - exp(-(k + r) * 0.5 * j));
+    data[j] = x1 - y;
+    data[3 + j] = y;
+  }
+#define INIT(n_t, th, d)                                                                    \
+  jacobian_init_tree(2, h, 1, parent, node_model, op_start, op_count, 8, op_code, NULL, NULL, \
+                     op_iarg, op_darg, 17, iargs, 11, dargs, root_x, root_p, 1, th,           \
+                     theta_idx, log_flags, n_t, kind, n_t == 2 ? index2 : index3, scale,      \
+                     obs_off, obs_n, 3, d, SOLVER_RADAU5, 1e-10, 1e-12, -1.0, 0)
+  int rc = INIT(2, theta0, data);
+  tree_fit_check("tree fit switch: init", rc == 0);
+  if (rc == 0) {
+    double J[6], pred[6], hi[6], lo[6];
+    jacobian_get_jacobian(J);
+    jacobian_get_predictions(pred);
+    tree_fit_check("tree fit switch: y has no value in decay's row",
+                   isnan(pred[3]) && J[3] == 0.0 && isfinite(pred[4]) && isfinite(pred[5]));
+    const double hstep = 1e-6;
+    for (int side = 0; side < 2; side++) {
+      double t0[1] = {exp(log(0.3) + (side ? -hstep : hstep))};
+      jacobian_free();
+      INIT(2, t0, data);
+      jacobian_get_predictions(side ? lo : hi);
+    }
+    double worst = 0.0;
+    for (int i = 0; i < 6; i++) {
+      if (isnan(data[i])) continue;
+      const double fd = (hi[i] - lo[i]) / (2 * hstep);
+      const double err = fabs(J[i] - fd) / fmax(fabs(fd), 1e-3);
+      if (!(err <= worst)) worst = err;
+    }
+    printf("     (worst relative Jacobian error vs central differences %.2e)\n", worst);
+    tree_fit_check("tree fit switch: Jacobian = central differences (1e-5)", worst < 1e-5);
+    jacobian_free();
+    INIT(2, theta0, data);
+    int info = 5;
+    for (int c = 0; c < 100 && info == 5; c++) info = jacobian_chunk(20);
+    double out[1];
+    jacobian_get_params(out);
+    printf("     (k = %.12f, info %d)\n", out[0], info);
+    tree_fit_check("tree fit switch: k = 0.7 across decay and isomer",
+                   info >= 1 && info <= 4 && fabs(out[0] - k) / k < 1e-6);
+    jacobian_free();
+  }
+  /* data for y in decay's row: skipped there (MxlPy drops a stage's missing prediction) */
+  double data_y0[9];
+  memcpy(data_y0, data, sizeof data);
+  data_y0[3] = 1.0;
+  rc = INIT(2, theta0, data_y0);
+  {
+    double J[6] = {0}, pred[6] = {0}, J0[6] = {0};
+    int failed = 0;
+    if (rc == 0) {
+      jacobian_get_jacobian(J);
+      jacobian_get_predictions(pred);
+      failed = jacobian_failed_experiment() >= 0;
+    }
+    jacobian_free();
+    if (INIT(2, theta0, data) == 0) jacobian_get_jacobian(J0);
+    jacobian_free();
+    int same = 1;
+    for (int i = 0; i < 6; i++) same &= J[i] == J0[i];
+    tree_fit_check("tree fit switch: data of a target the stage lacks is skipped",
+                   rc == 0 && isnan(pred[3]) && same && !failed);
+  }
+  /* a target no stage of the node has, with data: -3; without: fine */
+  double data_z[9];
+  memcpy(data_z, data, 6 * sizeof(double));
+  data_z[6] = data_z[7] = data_z[8] = NAN;
+  rc = INIT(3, theta0, data_z);
+  tree_fit_check("tree fit switch: a target in no stage, no data -> 0", rc == 0);
+  jacobian_free();
+  data_z[8] = 1.0;
+  rc = INIT(3, theta0, data_z);
+  tree_fit_check("tree fit switch: a target in no stage, with data -> -3", rc == -3);
+  jacobian_free();
+#undef INIT
+  ot_model_remove(h[0]);
+  ot_model_remove(h[1]);
+}
+
 static int cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 /* Host experiments (jacobian_tree_host): one op-tree node (decay: x = x0, integrate to 1,
@@ -780,6 +894,7 @@ int main(void) {
     free(files[i]);
   }
   test_tree_fit();
+  test_tree_fit_switch();
   test_tree_fit_host();
   if (n == 0) {
     printf("FAIL no vectors\n");

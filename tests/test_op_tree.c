@@ -14,19 +14,30 @@ static int failures = 0;
 
 #define MAX_N 4096
 
-/* Wire arrays built from a vector's readable ops. */
+/* Wire arrays built from a vector's readable ops; op_model / end_model: the model each op
+ * runs in and each node ends in, as the names were resolved. */
 typedef struct {
   int n_nodes, parent[64], model[64], flags[64], op_start[64], op_count[64];
-  int n_ops, op_code[MAX_N], op_iarg[MAX_N], op_darg[MAX_N];
+  int end_model[64];
+  int n_ops, op_code[MAX_N], op_iarg[MAX_N], op_darg[MAX_N], op_model[MAX_N];
   int n_iargs, iargs[MAX_N];
   int n_dargs;
   double dargs[MAX_N];
 } Wire;
 
+/* The models of a vector: `models` (name -> definition, directions), or without it the
+ * vector's `model` with the top-level `directions`. */
+#define MAX_MODELS 4
 typedef struct {
   const char *model;
   int n_y, n_pars;
 } Names;
+
+typedef struct {
+  int n;
+  Names nm[MAX_MODELS];
+  OtModel M[MAX_MODELS];
+} Models;
 
 static int index_of(const char *(*lookup)(const char *, int), const char *model, const char *name) {
   for (int i = 0;; i++) {
@@ -40,6 +51,36 @@ static int index_of(const char *(*lookup)(const char *, int), const char *model,
 
 static int var_idx(const Names *nm, const char *s) { return index_of(conformance_variable, nm->model, s); }
 static int par_idx(const Names *nm, const char *s) { return index_of(conformance_parameter, nm->model, s); }
+
+/* The index of the model called name among ms. */
+static int model_idx(const Models *ms, const char *name) {
+  for (int m = 0; name && m < ms->n; m++)
+    if (strcmp(ms->nm[m].model, name) == 0) return m;
+  fprintf(stderr, "unknown model %s\n", name ? name : "(null)");
+  exit(2);
+}
+
+/* Builds every model of vector v into ms. Returns 0, or -1 for an unknown one. */
+static int build_models(const JVal *v, Models *ms) {
+  const JVal *models = jget(v, "models");
+  ms->n = 0;
+  const int n = models ? models->n : 1;
+  if (n > MAX_MODELS) return -1;
+  for (int m = 0; m < n; m++) {
+    Names *nm = &ms->nm[ms->n];
+    nm->model = models ? models->keys[m] : jstr(jget(v, "model"));
+    nm->n_y = nm->n_pars = 0;
+    while (conformance_variable(nm->model, nm->n_y)) nm->n_y++;
+    while (conformance_parameter(nm->model, nm->n_pars)) nm->n_pars++;
+    const JVal *dirs = models ? jget(models->vals[m], "directions") : jget(v, "directions");
+    int dir_par[16];
+    if (!nm->n_y || !dirs || dirs->n > 16) return -1;
+    for (int j = 0; j < dirs->n; j++) dir_par[j] = par_idx(nm, dirs->vals[j]->str);
+    if (conformance_model(nm->model, dirs->n, dir_par, &ms->M[ms->n]) != 0) return -1;
+    ms->n++;
+  }
+  return 0;
+}
 
 static void put_list(Wire *w, const Names *nm, const JVal *list, int params) {
   const int n = list ? list->n : 0;
@@ -60,9 +101,13 @@ static int fn_idx(const Names *nm, const JVal *v) {
   return s ? index_of(conformance_fn_name, nm->model, s) : -1;
 }
 
-static void build_op(Wire *w, const Names *nm, const JVal *op) {
+/* Lowers one readable op; names resolve against the model current at it (*cur), which a
+ * switch moves on. */
+static void build_op(Wire *w, const Models *ms, int *cur, const JVal *op) {
   const char *kind = jstr(jget(op, "op"));
+  const Names *nm = &ms->nm[*cur];
   const int o = w->n_ops++;
+  w->op_model[o] = *cur;
   w->op_iarg[o] = w->n_iargs;
   w->op_darg[o] = w->n_dargs;
   if (strcmp(kind, "set") == 0) {
@@ -107,16 +152,34 @@ static void build_op(Wire *w, const Names *nm, const JVal *op) {
     w->op_code[o] = OT_EMIT_STATE;
   } else if (strcmp(kind, "discard") == 0) {
     w->op_code[o] = OT_DISCARD;
+  } else if (strcmp(kind, "switch") == 0) {
+    /* iargs [target, src_x..., src_p...], dargs [defaults..., default_rows flattened] */
+    w->op_code[o] = OT_SWITCH;
+    const int target = model_idx(ms, jstr(jget(op, "model")));
+    const JVal *sx = jget(op, "src_x"), *sp = jget(op, "src_p");
+    const JVal *def = jget(op, "defaults"), *rows = jget(op, "default_rows");
+    w->iargs[w->n_iargs++] = target;
+    for (int i = 0; i < sx->n; i++) w->iargs[w->n_iargs++] = (int)sx->vals[i]->num;
+    for (int i = 0; i < sp->n; i++) w->iargs[w->n_iargs++] = (int)sp->vals[i]->num;
+    for (int i = 0; i < def->n; i++) w->dargs[w->n_dargs++] = def->vals[i]->num;
+    for (int i = 0; rows && i < rows->n; i++) {
+      const JVal *row = rows->vals[i];
+      for (int r = 0; r < row->n; r++) w->dargs[w->n_dargs++] = row->vals[r]->num;
+    }
+    *cur = target;
   } else {
     fprintf(stderr, "unknown op %s\n", kind);
     exit(2);
   }
 }
 
-/* What the sink collects. */
+/* What the sink collects; each row in its op's model, each checkpoint in its node's end
+ * model. */
 typedef struct {
-  int n_y, n_pars, n_wrt;
-  int n_rows, row_node[1024];
+  const Models *ms;
+  const int *op_model, *end_model;
+  int n_wrt;
+  int n_rows, row_node[1024], row_op[1024];
   double row_t[1024], row_x[1024 * 8], row_S[1024 * 64];
   int status[64];
   int has_cp[64];
@@ -125,13 +188,14 @@ typedef struct {
 
 static int on_row(void *ctx, int node, int op, double t_out, double t_local, const double *x,
                   const double *S, const double *p, const double *P) {
-  (void)op, (void)t_local, (void)p, (void)P;
+  (void)t_local, (void)p, (void)P;
   Got *g = (Got *)ctx;
-  const int r = g->n_rows++;
+  const int r = g->n_rows++, n_y = g->ms->nm[g->op_model[op]].n_y;
   g->row_node[r] = node;
+  g->row_op[r] = op;
   g->row_t[r] = t_out;
-  memcpy(g->row_x + r * 8, x, (size_t)g->n_y * sizeof(double));
-  if (g->n_wrt > 0) memcpy(g->row_S + r * 64, S, (size_t)g->n_y * g->n_wrt * sizeof(double));
+  memcpy(g->row_x + r * 8, x, (size_t)n_y * sizeof(double));
+  if (g->n_wrt > 0) memcpy(g->row_S + r * 64, S, (size_t)n_y * g->n_wrt * sizeof(double));
   return 0;
 }
 
@@ -140,11 +204,12 @@ static int on_node(void *ctx, int node, int status, const OtState *st) {
   g->status[node] = status;
   g->has_cp[node] = st != NULL;
   if (st) {
-    memcpy(g->cp_x[node], st->x, (size_t)g->n_y * sizeof(double));
-    memcpy(g->cp_p[node], st->p, (size_t)g->n_pars * sizeof(double));
+    const Names *nm = &g->ms->nm[g->end_model[node]];
+    memcpy(g->cp_x[node], st->x, (size_t)nm->n_y * sizeof(double));
+    memcpy(g->cp_p[node], st->p, (size_t)nm->n_pars * sizeof(double));
     if (g->n_wrt > 0) {
-      memcpy(g->cp_S[node], st->S, (size_t)g->n_y * g->n_wrt * sizeof(double));
-      memcpy(g->cp_P[node], st->P, (size_t)g->n_pars * g->n_wrt * sizeof(double));
+      memcpy(g->cp_S[node], st->S, (size_t)nm->n_y * g->n_wrt * sizeof(double));
+      memcpy(g->cp_P[node], st->P, (size_t)nm->n_pars * g->n_wrt * sizeof(double));
     }
     g->cp_offset[node] = st->offset;
   }
@@ -163,6 +228,21 @@ static int check(const char *what, const char *vec, int solver, double got, doub
   return 0;
 }
 
+/* The column of a sensitivity by its wrt name (wrt names are model independent). */
+static int wrt_col(const JVal *wrt, const char *name) {
+  for (int c = 0; c < wrt->n; c++)
+    if (strcmp(wrt->vals[c]->str, name) == 0) return c;
+  fprintf(stderr, "unknown wrt %s\n", name);
+  exit(2);
+}
+
+/* The parameter index of name in model nm, -1 if it has none. */
+static int par_or_none(const Names *nm, const char *name) {
+  for (int i = 0; i < nm->n_pars; i++)
+    if (strcmp(conformance_parameter(nm->model, i), name) == 0) return i;
+  return -1;
+}
+
 static void run_vector(const char *path) {
   JVal *v = jparse_file(path);
   if (!v) {
@@ -171,20 +251,16 @@ static void run_vector(const char *path) {
     return;
   }
   const char *name = jstr(jget(v, "name"));
-  Names nm = {jstr(jget(v, "model")), 0, 0};
-  while (conformance_variable(nm.model, nm.n_y)) nm.n_y++;
-  while (conformance_parameter(nm.model, nm.n_pars)) nm.n_pars++;
-  const JVal *wrt = jget(v, "wrt"), *dirs = jget(v, "directions");
-  int n_wrt = wrt->n, wrt_idx[16], dir_par[16];
-  for (int r = 0; r < n_wrt; r++) wrt_idx[r] = par_idx(&nm, wrt->vals[r]->str);
-  for (int j = 0; j < dirs->n; j++) dir_par[j] = par_idx(&nm, dirs->vals[j]->str);
-  OtModel M;
-  if (conformance_model(nm.model, dirs->n, dir_par, &M) != 0) {
-    printf("FAIL %s: unknown model %s\n", name, nm.model);
+  static Models ms;
+  if (build_models(v, &ms) != 0) {
+    printf("FAIL %s: unknown model\n", name);
     failures++;
     jfree(v);
     return;
   }
+  const int base = model_idx(&ms, jstr(jget(v, "model")));
+  const JVal *wrt = jget(v, "wrt");
+  const int n_wrt = wrt->n;
 
   static Wire w;
   memset(&w, 0, sizeof w);
@@ -192,29 +268,52 @@ static void run_vector(const char *path) {
   w.n_nodes = nodes->n;
   for (int k = 0; k < nodes->n; k++) {
     const JVal *nd = nodes->vals[k];
+    const char *start_model = jstr(jget(nd, "model"));
+    int cur = start_model ? model_idx(&ms, start_model) : base;
     w.parent[k] = (int)jnum(jget(nd, "parent"), -1);
-    w.model[k] = 0;
+    w.model[k] = cur;
     w.flags[k] = (jnum(jget(nd, "record"), 1) ? OT_NODE_RECORD : 0) |
                  (jnum(jget(nd, "checkpoint"), 0) ? OT_NODE_CHECKPOINT : 0);
     const JVal *ops = jget(nd, "ops");
     w.op_start[k] = w.n_ops;
     w.op_count[k] = ops->n;
-    for (int o = 0; o < ops->n; o++) build_op(&w, &nm, ops->vals[o]);
+    for (int o = 0; o < ops->n; o++) build_op(&w, &ms, &cur, ops->vals[o]);
+    w.end_model[k] = cur;
   }
   OtTree T = {w.n_nodes, w.parent, w.model, w.flags, w.op_start, w.op_count, w.n_ops,
               w.op_code, NULL, NULL, w.op_iarg, w.op_darg, w.n_iargs, w.iargs, w.n_dargs,
               w.dargs};
+  {
+    /* ot_models_of agrees with the models the names were resolved in */
+    static int om[MAX_N], em[64];
+    ot_models_of(&T, ms.n, om, em);
+    int same = 1;
+    for (int o = 0; o < w.n_ops; o++) same &= om[o] == w.op_model[o];
+    for (int k = 0; k < w.n_nodes; k++) same &= em[k] == w.end_model[k];
+    if (!same) {
+      printf("FAIL %s: ot_models_of differs from the vector's models\n", name);
+      failures++;
+    }
+  }
 
+  /* roots: the i-th root node's start model; P seeded with the wrt selection */
   const JVal *roots = jget(v, "roots");
   static double rx[16][8], rp[16][16], rS[16][64], rP[16][128];
+  static int root_model[16];
   OtState states[16];
-  for (int i = 0; i < roots->n; i++) {
+  for (int i = 0, k = 0; i < roots->n; i++, k++) {
+    while (w.parent[k] >= 0) k++;
+    root_model[i] = w.model[k];
+    const Names *nm = &ms.nm[root_model[i]];
     const JVal *r = roots->vals[i], *x = jget(r, "x"), *p = jget(r, "p");
-    for (int k = 0; k < x->n; k++) rx[i][var_idx(&nm, x->keys[k])] = x->vals[k]->num;
-    for (int k = 0; k < p->n; k++) rp[i][par_idx(&nm, p->keys[k])] = p->vals[k]->num;
+    for (int q = 0; q < x->n; q++) rx[i][var_idx(nm, x->keys[q])] = x->vals[q]->num;
+    for (int q = 0; q < p->n; q++) rp[i][par_idx(nm, p->keys[q])] = p->vals[q]->num;
     memset(rS[i], 0, sizeof rS[i]);
     memset(rP[i], 0, sizeof rP[i]);
-    for (int q = 0; q < n_wrt; q++) rP[i][q * nm.n_pars + wrt_idx[q]] = 1.0;
+    for (int q = 0; q < n_wrt; q++) {
+      const int j = par_or_none(nm, wrt->vals[q]->str);
+      if (j >= 0) rP[i][q * nm->n_pars + j] = 1.0;
+    }
     states[i] = (OtState){rx[i], rp[i], rS[i], rP[i], jnum(jget(r, "offset"), 0),
                           jnum(jget(r, "clock"), 0)};
   }
@@ -222,23 +321,36 @@ static void run_vector(const char *path) {
 
   const double rtol = jnum(jget(v, "rtol"), 1e-6), atol = jnum(jget(v, "atol"), 1e-9);
   const JVal *exp = jget(v, "expected"), *solvers = jget(v, "solvers");
+  const char *want_rc = jstr(jget(exp, "rc"));
+  if (want_rc && strcmp(want_rc, "bad_tree") != 0) {
+    printf("FAIL %s: unknown expected rc %s\n", name, want_rc);
+    failures++;
+    jfree(v);
+    return;
+  }
   for (int si = 0; si < solvers->n; si++) {
     const int solver = (int)solvers->vals[si]->num;
     OtOptions opt = {solver, jnum(jget(v, "solver_rtol"), 1e-10),
                      jnum(jget(v, "solver_atol"), 1e-12), 0, n_wrt};
     static Got g;
     memset(&g, 0, sizeof g);
-    g.n_y = nm.n_y, g.n_pars = nm.n_pars, g.n_wrt = n_wrt;
+    g.ms = &ms, g.op_model = w.op_model, g.end_model = w.end_model, g.n_wrt = n_wrt;
     OtSink sink = {&g, on_row, on_node, NULL};
     const int before = failures;
-    int rc = ot_run(&M, 1, &T, &start, &opt, &sink);
-    if (rc != 0) {
+    int rc = ot_run(ms.M, ms.n, &T, &start, &opt, &sink);
+    if (want_rc) {
+      /* a rejected tree: no status or rows to compare */
+      if (rc != OT_BAD_TREE) {
+        printf("FAIL %s [solver %d]: ot_run returned %d, expected OT_BAD_TREE\n", name, solver, rc);
+        failures++;
+      }
+    } else if (rc != 0) {
       printf("FAIL %s [solver %d]: ot_run returned %d\n", name, solver, rc);
       failures++;
       continue;
     }
     const JVal *status = jget(exp, "status");
-    for (int k = 0; k < status->n; k++) {
+    for (int k = 0; !want_rc && k < status->n; k++) {
       const char *s = status->vals[k]->str;
       const int ok = strcmp(s, "ok") == 0 ? g.status[k] == OT_OK
                      : strcmp(s, "skipped") == 0 ? g.status[k] == OT_SKIPPED
@@ -250,11 +362,13 @@ static void run_vector(const char *path) {
       }
     }
     const JVal *rows = jget(exp, "rows");
-    if (rows->n != g.n_rows) {
+    if (!want_rc && rows->n != g.n_rows) {
       printf("FAIL %s [solver %d]: %d rows, expected %d\n", name, solver, g.n_rows, rows->n);
       failures++;
-    } else {
+    } else if (!want_rc) {
       for (int r = 0; r < rows->n; r++) {
+        /* x and S by name in the model of the op that recorded the row */
+        const Names *nm = &ms.nm[w.op_model[g.row_op[r]]];
         const JVal *row = rows->vals[r], *x = jget(row, "x"), *S = jget(row, "S");
         char what[128];
         if (g.row_node[r] != (int)jnum(jget(row, "node"), -1)) {
@@ -265,27 +379,25 @@ static void run_vector(const char *path) {
         check(what, name, solver, g.row_t[r], jnum(jget(row, "t"), NAN), 1e-12, 1e-12);
         for (int k = 0; k < x->n; k++) {
           snprintf(what, sizeof what, "row %d %s", r, x->keys[k]);
-          check(what, name, solver, g.row_x[r * 8 + var_idx(&nm, x->keys[k])], x->vals[k]->num,
+          check(what, name, solver, g.row_x[r * 8 + var_idx(nm, x->keys[k])], x->vals[k]->num,
                 rtol, atol);
         }
         for (int q = 0; S && q < S->n; q++) {
-          const int wq = par_idx(&nm, S->keys[q]);
-          int col = -1;
-          for (int c = 0; c < n_wrt; c++)
-            if (wrt_idx[c] == wq) col = c;
+          const int col = wrt_col(wrt, S->keys[q]);
           const JVal *sv = S->vals[q];
           for (int k = 0; k < sv->n; k++) {
             snprintf(what, sizeof what, "row %d d%s/d%s", r, sv->keys[k], S->keys[q]);
-            check(what, name, solver, g.row_S[r * 64 + col * nm.n_y + var_idx(&nm, sv->keys[k])],
+            check(what, name, solver, g.row_S[r * 64 + col * nm->n_y + var_idx(nm, sv->keys[k])],
                   sv->vals[k]->num, rtol, atol);
           }
         }
       }
     }
     const JVal *cps = jget(exp, "checkpoints");
-    for (int c = 0; c < cps->n; c++) {
+    for (int c = 0; !want_rc && c < cps->n; c++) {
       const JVal *cp = cps->vals[c];
       const int k = (int)jnum(jget(cp, "node"), -1);
+      const Names *nm = &ms.nm[w.end_model[k]];
       char what[128];
       if (!g.has_cp[k]) {
         printf("FAIL %s [solver %d]: no checkpoint of node %d\n", name, solver, k);
@@ -295,30 +407,26 @@ static void run_vector(const char *path) {
       const JVal *x = jget(cp, "x"), *p = jget(cp, "p"), *S = jget(cp, "S"), *P = jget(cp, "P");
       for (int i = 0; i < x->n; i++) {
         snprintf(what, sizeof what, "checkpoint %d %s", k, x->keys[i]);
-        check(what, name, solver, g.cp_x[k][var_idx(&nm, x->keys[i])], x->vals[i]->num, rtol, atol);
+        check(what, name, solver, g.cp_x[k][var_idx(nm, x->keys[i])], x->vals[i]->num, rtol, atol);
       }
       for (int i = 0; p && i < p->n; i++) {
         snprintf(what, sizeof what, "checkpoint %d param %s", k, p->keys[i]);
-        check(what, name, solver, g.cp_p[k][par_idx(&nm, p->keys[i])], p->vals[i]->num, rtol, atol);
+        check(what, name, solver, g.cp_p[k][par_idx(nm, p->keys[i])], p->vals[i]->num, rtol, atol);
       }
       for (int q = 0; S && q < S->n; q++) {
-        int col = -1;
-        for (int cc = 0; cc < n_wrt; cc++)
-          if (wrt_idx[cc] == par_idx(&nm, S->keys[q])) col = cc;
+        const int col = wrt_col(wrt, S->keys[q]);
         for (int i = 0; i < S->vals[q]->n; i++) {
           snprintf(what, sizeof what, "checkpoint %d d%s/d%s", k, S->vals[q]->keys[i], S->keys[q]);
-          check(what, name, solver, g.cp_S[k][col * nm.n_y + var_idx(&nm, S->vals[q]->keys[i])],
+          check(what, name, solver, g.cp_S[k][col * nm->n_y + var_idx(nm, S->vals[q]->keys[i])],
                 S->vals[q]->vals[i]->num, rtol, atol);
         }
       }
       for (int q = 0; P && q < P->n; q++) {
-        int col = -1;
-        for (int cc = 0; cc < n_wrt; cc++)
-          if (wrt_idx[cc] == par_idx(&nm, P->keys[q])) col = cc;
+        const int col = wrt_col(wrt, P->keys[q]);
         for (int i = 0; i < P->vals[q]->n; i++) {
           snprintf(what, sizeof what, "checkpoint %d d%s/d%s", k, P->vals[q]->keys[i], P->keys[q]);
           check(what, name, solver,
-                g.cp_P[k][col * nm.n_pars + par_idx(&nm, P->vals[q]->keys[i])],
+                g.cp_P[k][col * nm->n_pars + par_idx(nm, P->vals[q]->keys[i])],
                 P->vals[q]->vals[i]->num, rtol, atol);
         }
       }
@@ -326,56 +434,69 @@ static void run_vector(const char *path) {
       check(what, name, solver, g.cp_offset[k], jnum(jget(cp, "offset"), NAN), 1e-12, 1e-12);
     }
     if (si == 0) {
-      /* The same tree through the flat entry point (model handle, result buffer): equal. */
-      intptr_t fns[8], grads[8];
-      for (int f = 0; f < M.n_fns; f++) {
-        fns[f] = (intptr_t)M.fns[f].fn;
-        grads[f] = (intptr_t)M.fns[f].grad;
+      /* The same tree through the flat entry point (model handles, result buffer): equal.
+       * Rows have their op's model's sizes, checkpoints their node's end model's. */
+      int h[MAX_MODELS];
+      for (int m = 0; m < ms.n; m++) {
+        const OtModel *M = &ms.M[m];
+        intptr_t fns[8], grads[8];
+        for (int f = 0; f < M->n_fns; f++) {
+          fns[f] = (intptr_t)M->fns[f].fn;
+          grads[f] = (intptr_t)M->fns[f].grad;
+        }
+        h[m] = ot_model_add(M->n_y, M->n_pars, (intptr_t)M->rhs, (intptr_t)M->jac, M->n_dir_p,
+                            M->dir_par, (intptr_t)M->aug_direct, (intptr_t)M->aug_general,
+                            M->n_link, M->link, M->n_fns, fns, grads, 0, 0, 0);
       }
-      const int h = ot_model_add(M.n_y, M.n_pars, (intptr_t)M.rhs, (intptr_t)M.jac, M.n_dir_p,
-                                 M.dir_par, (intptr_t)M.aug_direct, (intptr_t)M.aug_general,
-                                 M.n_link, M.link, M.n_fns, fns, grads, 0, 0, 0);
       static double fx[64], fp[64], fS[64], fP[128], offs[16];
+      const int wz = n_wrt > 0 ? n_wrt : 1;
       int ix = 0, ip = 0;
       for (int i = 0; i < roots->n; i++) {
-        memcpy(fx + ix, rx[i], (size_t)nm.n_y * sizeof(double));
-        memcpy(fp + ip, rp[i], (size_t)nm.n_pars * sizeof(double));
-        memcpy(fS + ix * (n_wrt > 0 ? n_wrt : 1), rS[i], (size_t)nm.n_y * n_wrt * sizeof(double));
-        memcpy(fP + ip * (n_wrt > 0 ? n_wrt : 1), rP[i], (size_t)nm.n_pars * n_wrt * sizeof(double));
+        const Names *nm = &ms.nm[root_model[i]];
+        memcpy(fx + ix, rx[i], (size_t)nm->n_y * sizeof(double));
+        memcpy(fp + ip, rp[i], (size_t)nm->n_pars * sizeof(double));
+        memcpy(fS + ix * wz, rS[i], (size_t)nm->n_y * n_wrt * sizeof(double));
+        memcpy(fP + ip * wz, rP[i], (size_t)nm->n_pars * n_wrt * sizeof(double));
         offs[i] = states[i].offset;
-        ix += nm.n_y;
-        ip += nm.n_pars;
+        ix += nm->n_y;
+        ip += nm->n_pars;
       }
       /* root S / P are root-major blocks of n_wrt x n_y (n_pars) */
-      int rc2 = ot_run_tree(1, &h, w.n_nodes, w.parent, w.model, w.flags, w.op_start, w.op_count,
-                            w.n_ops, w.op_code, NULL, NULL, w.op_iarg, w.op_darg, w.n_iargs, w.iargs,
-                            w.n_dargs, w.dargs, fx, fp, fS, fP, offs, solver, opt.rtol, opt.atol, 0,
-                            n_wrt);
-      int same = rc2 == 0 && ot_result_rows() == g.n_rows;
-      static int st[64], nodes2[1024];
+      int rc2 = ot_run_tree(ms.n, h, w.n_nodes, w.parent, w.model, w.flags, w.op_start,
+                            w.op_count, w.n_ops, w.op_code, NULL, NULL, w.op_iarg, w.op_darg,
+                            w.n_iargs, w.iargs, w.n_dargs, w.dargs, fx, fp, fS, fP, offs, solver,
+                            opt.rtol, opt.atol, 0, n_wrt);
+      int same = rc2 == rc && (want_rc || ot_result_rows() == g.n_rows);
+      static int st[64], nodes2[1024], ops2[1024];
       static double t2[1024], x2[8192], S2[65536];
-      if (same) {
-        ot_result_get_rows(nodes2, NULL, t2, NULL, x2, NULL, n_wrt > 0 ? S2 : NULL, NULL);
+      if (same && !want_rc) {
+        ot_result_get_rows(nodes2, ops2, t2, NULL, x2, NULL, n_wrt > 0 ? S2 : NULL, NULL);
         ot_result_get_status(st);
+        size_t xo = 0, so = 0;
         for (int r = 0; r < g.n_rows && same; r++) {
-          same = nodes2[r] == g.row_node[r] && t2[r] == g.row_t[r];
-          for (int i = 0; i < nm.n_y; i++) same &= x2[r * nm.n_y + i] == g.row_x[r * 8 + i];
-          for (int i = 0; i < nm.n_y * n_wrt; i++)
-            same &= S2[r * nm.n_y * n_wrt + i] == g.row_S[r * 64 + i];
+          const int n_y = ms.nm[w.op_model[g.row_op[r]]].n_y;
+          same = nodes2[r] == g.row_node[r] && ops2[r] == g.row_op[r] && t2[r] == g.row_t[r];
+          for (int i = 0; i < n_y; i++) same &= x2[xo + i] == g.row_x[r * 8 + i];
+          for (int i = 0; i < n_y * n_wrt; i++) same &= S2[so + i] == g.row_S[r * 64 + i];
+          xo += (size_t)n_y;
+          so += (size_t)n_y * n_wrt;
         }
+        same &= ot_result_x_len() == (int)xo;
         for (int k = 0; k < w.n_nodes; k++) same &= st[k] == g.status[k];
         for (int k = 0; k < w.n_nodes && same; k++) {
+          const Names *nm = &ms.nm[w.end_model[k]];
           double cx[8], cp[16], oc[2];
           const int have = ot_result_get_checkpoint(k, cx, cp, NULL, NULL, oc) == 0;
           same &= have == g.has_cp[k];
           if (have) {
-            for (int i = 0; i < nm.n_y; i++) same &= cx[i] == g.cp_x[k][i];
+            for (int i = 0; i < nm->n_y; i++) same &= cx[i] == g.cp_x[k][i];
+            for (int i = 0; i < nm->n_pars; i++) same &= cp[i] == g.cp_p[k][i];
             same &= oc[0] == g.cp_offset[k];
           }
         }
       }
       ot_result_free();
-      ot_model_remove(h);
+      for (int m = 0; m < ms.n; m++) ot_model_remove(h[m]);
       if (!same) {
         printf("FAIL %s: ot_run_tree differs from ot_run (rc %d)\n", name, rc2);
         failures++;

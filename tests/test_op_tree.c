@@ -870,6 +870,25 @@ static void test_tree_fit_host(void) {
   ot_model_remove(h);
 }
 
+/* Two nodes sharing one op range (here in different models) are rejected: rows are sized by
+ * their op's model, which a shared op can't have for both. */
+static void test_shared_op_range(void) {
+  OtModel M[2];
+  conformance_model("decay", 0, NULL, &M[0]);
+  conformance_model("isomer", 0, NULL, &M[1]);
+  int parent[2] = {-1, -1}, model[2] = {0, 1}, flags[2] = {1, 1};
+  int start[2] = {0, 0}, count[2] = {1, 1}, code[1] = {OT_RESTART}, ia[1] = {0}, da[1] = {0};
+  OtTree T = {2, parent, model, flags, start, count, 1, code, NULL, NULL, ia, da, 0, NULL, 0, NULL};
+  OtOptions opt = {0, 1e-8, 1e-8, 0, 0};
+  const int rc = ot_check(M, 2, &T, &opt);
+  if (rc != OT_BAD_TREE) {
+    printf("FAIL shared op range: ot_check returned %d, expected OT_BAD_TREE\n", rc);
+    failures++;
+  } else {
+    printf("ok   shared op range rejected\n");
+  }
+}
+
 int main(void) {
   const char *dir = "tests/conformance";
   DIR *d = opendir(dir);
@@ -896,6 +915,7 @@ int main(void) {
   test_tree_fit();
   test_tree_fit_switch();
   test_tree_fit_host();
+  test_shared_op_range();
   if (n == 0) {
     printf("FAIL no vectors\n");
     failures++;

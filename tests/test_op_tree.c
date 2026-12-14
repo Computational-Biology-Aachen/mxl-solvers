@@ -243,6 +243,26 @@ static int par_or_none(const Names *nm, const char *name) {
   return -1;
 }
 
+/* The vector's nodes as wire arrays; a node without `model` starts in base. */
+static void build_nodes(const JVal *nodes, const Models *ms, int base, Wire *w) {
+  memset(w, 0, sizeof *w);
+  w->n_nodes = nodes->n;
+  for (int k = 0; k < nodes->n; k++) {
+    const JVal *nd = nodes->vals[k];
+    const char *start_model = jstr(jget(nd, "model"));
+    int cur = start_model ? model_idx(ms, start_model) : base;
+    w->parent[k] = (int)jnum(jget(nd, "parent"), -1);
+    w->model[k] = cur;
+    w->flags[k] = (jnum(jget(nd, "record"), 1) ? OT_NODE_RECORD : 0) |
+                  (jnum(jget(nd, "checkpoint"), 0) ? OT_NODE_CHECKPOINT : 0);
+    const JVal *ops = jget(nd, "ops");
+    w->op_start[k] = w->n_ops;
+    w->op_count[k] = ops->n;
+    for (int o = 0; o < ops->n; o++) build_op(w, ms, &cur, ops->vals[o]);
+    w->end_model[k] = cur;
+  }
+}
+
 static void run_vector(const char *path) {
   JVal *v = jparse_file(path);
   if (!v) {
@@ -263,23 +283,7 @@ static void run_vector(const char *path) {
   const int n_wrt = wrt->n;
 
   static Wire w;
-  memset(&w, 0, sizeof w);
-  const JVal *nodes = jget(v, "nodes");
-  w.n_nodes = nodes->n;
-  for (int k = 0; k < nodes->n; k++) {
-    const JVal *nd = nodes->vals[k];
-    const char *start_model = jstr(jget(nd, "model"));
-    int cur = start_model ? model_idx(&ms, start_model) : base;
-    w.parent[k] = (int)jnum(jget(nd, "parent"), -1);
-    w.model[k] = cur;
-    w.flags[k] = (jnum(jget(nd, "record"), 1) ? OT_NODE_RECORD : 0) |
-                 (jnum(jget(nd, "checkpoint"), 0) ? OT_NODE_CHECKPOINT : 0);
-    const JVal *ops = jget(nd, "ops");
-    w.op_start[k] = w.n_ops;
-    w.op_count[k] = ops->n;
-    for (int o = 0; o < ops->n; o++) build_op(&w, &ms, &cur, ops->vals[o]);
-    w.end_model[k] = cur;
-  }
+  build_nodes(jget(v, "nodes"), &ms, base, &w);
   OtTree T = {w.n_nodes, w.parent, w.model, w.flags, w.op_start, w.op_count, w.n_ops,
               w.op_code, NULL, NULL, w.op_iarg, w.op_darg, w.n_iargs, w.iargs, w.n_dargs,
               w.dargs};
@@ -798,6 +802,157 @@ static void test_tree_fit_switch(void) {
   ot_model_remove(h[1]);
 }
 
+/* ------------------------------------------------------------------ */
+/* Fit vectors (tests/conformance/fit): jacobian_init_tree             */
+/* ------------------------------------------------------------------ */
+/* The index of name in a NULL-terminated name lookup of model, -1 if it has none. */
+static int soft_idx(const char *(*lookup)(const char *, int), const char *model, const char *name) {
+  for (int i = 0;; i++) {
+    const char *s = lookup(model, i);
+    if (!s) return -1;
+    if (strcmp(s, name) == 0) return i;
+  }
+}
+
+/* One fit vector with every solver it lists: predictions and the Jacobian at θ0, then the
+ * fitted θ (the format: MxlPy scripts/op_tree_vectors.py, "Op-tree fits"). */
+static void run_fit_vector(const char *path) {
+  JVal *v = jparse_file(path);
+  if (!v) {
+    printf("FAIL %s: unreadable\n", path);
+    failures++;
+    return;
+  }
+  const char *name = jstr(jget(v, "name"));
+  static Models ms;
+  if (build_models(v, &ms) != 0) {
+    printf("FAIL %s: unknown model\n", name);
+    failures++;
+    jfree(v);
+    return;
+  }
+  const JVal *models = jget(v, "models"), *nodes = jget(v, "nodes");
+  static Wire w;
+  build_nodes(nodes, &ms, 0, &w);
+  int handles[MAX_MODELS];
+  for (int m = 0; m < ms.n; m++) {
+    const OtModel *M = &ms.M[m];
+    intptr_t fns[8], grads[8];
+    for (int f = 0; f < M->n_fns; f++) {
+      fns[f] = (intptr_t)M->fns[f].fn;
+      grads[f] = (intptr_t)M->fns[f].grad;
+    }
+    handles[m] = ot_model_add(M->n_y, M->n_pars, (intptr_t)M->rhs, (intptr_t)M->jac, M->n_dir_p,
+                              M->dir_par, (intptr_t)M->aug_direct, (intptr_t)M->aug_general,
+                              M->n_link, M->link, M->n_fns, fns, grads, M->n_derived,
+                              (intptr_t)M->derived, (intptr_t)M->derived_grad);
+  }
+  /* roots, concatenated in root order in their start models */
+  const JVal *roots = jget(v, "roots");
+  static double rx[256], rp[256];
+  int nx = 0, np = 0;
+  for (int i = 0, k = 0; i < roots->n; i++, k++) {
+    while (w.parent[k] >= 0) k++;
+    const Names *nm = &ms.nm[w.model[k]];
+    const JVal *x = jget(roots->vals[i], "x"), *p = jget(roots->vals[i], "p");
+    for (int q = 0; q < x->n; q++) rx[nx + var_idx(nm, x->keys[q])] = x->vals[q]->num;
+    for (int q = 0; q < p->n; q++) rp[np + par_idx(nm, p->keys[q])] = p->vals[q]->num;
+    nx += nm->n_y;
+    np += nm->n_pars;
+  }
+  /* θ: per model the parameter each θ feeds (-1: none) */
+  const JVal *theta = jget(v, "theta"), *theta0 = jget(v, "theta0"), *logv = jget(v, "log");
+  const int n_theta = theta->n;
+  int theta_idx[MAX_MODELS * 16], log_flags[16];
+  double th0[16];
+  for (int r = 0; r < n_theta; r++) {
+    th0[r] = theta0->vals[r]->num;
+    log_flags[r] = (int)logv->vals[r]->num;
+  }
+  for (int m = 0; m < ms.n; m++) {
+    const JVal *map = jget(models->vals[m], "theta");
+    for (int r = 0; r < n_theta; r++) {
+      const char *s = jstr(map->vals[r]);
+      theta_idx[m * n_theta + r] = s ? par_idx(&ms.nm[m], s) : -1;
+    }
+  }
+  /* targets: per model its state or derived index, -1 if it has none */
+  const JVal *targets = jget(v, "targets"), *scale = jget(v, "scale");
+  const int n_t = targets->n;
+  int kind[16], tindex[MAX_MODELS * 16];
+  double tscale[16];
+  for (int t = 0; t < n_t; t++) {
+    const char *tn = jstr(jget(targets->vals[t], "name"));
+    kind[t] = strcmp(jstr(jget(targets->vals[t], "kind")), "state") == 0 ? TARGET_STATE
+                                                                          : TARGET_DERIVED;
+    tscale[t] = scale->vals[t]->num;
+    for (int m = 0; m < ms.n; m++)
+      tindex[m * n_t + t] = soft_idx(kind[t] == TARGET_STATE ? conformance_variable
+                                                             : conformance_derived,
+                                     ms.nm[m].model, tn);
+  }
+  int obs_off[64], obs_n[64], n_points = 0;
+  for (int k = 0; k < w.n_nodes; k++) {
+    obs_n[k] = (int)jnum(jget(nodes->vals[k], "obs_n"), 0);
+    obs_off[k] = n_points;
+    n_points += obs_n[k];
+  }
+  const JVal *data = jget(v, "data"), *exp = jget(v, "expected");
+  const int m_rows = n_t * n_points;
+  static double y[MAX_N], pred[MAX_N], J[MAX_N];
+  for (int i = 0; i < m_rows; i++) y[i] = jnum(data->vals[i], NAN);
+  const double rtol = jnum(jget(v, "rtol"), 1e-6), atol = jnum(jget(v, "atol"), 1e-9);
+  const double fit_rtol = jnum(jget(v, "fit_rtol"), 1e-4);
+  const JVal *want_model = jget(exp, "model"), *want_res = jget(exp, "residuals");
+  const JVal *want_jac = jget(exp, "jacobian"), *want_theta = jget(exp, "theta");
+  const JVal *solvers = jget(v, "solvers");
+  for (int si = 0; si < solvers->n; si++) {
+    const int solver = (int)solvers->vals[si]->num;
+    const int before = failures;
+    const int rc = jacobian_init_tree(
+        ms.n, handles, w.n_nodes, w.parent, w.model, w.op_start, w.op_count, w.n_ops, w.op_code,
+        NULL, NULL, w.op_iarg, w.op_darg, w.n_iargs, w.iargs, w.n_dargs, w.dargs, rx, rp, n_theta,
+        th0, theta_idx, log_flags, n_t, kind, tindex, tscale, obs_off, obs_n, n_points, y, solver,
+        jnum(jget(v, "solver_rtol"), 1e-10), jnum(jget(v, "solver_atol"), 1e-12), -1.0, 0);
+    if (rc != 0) {
+      printf("FAIL %s [solver %d]: jacobian_init_tree returned %d\n", name, solver, rc);
+      failures++;
+      continue;
+    }
+    jacobian_get_predictions(pred);
+    jacobian_get_jacobian(J);
+    for (int i = 0; i < m_rows; i++) {
+      const JVal *wm = want_model->vals[i];
+      if (wm->type != J_NULL) check("model", name, solver, pred[i], wm->num, rtol, atol);
+      for (int r = 0; r < n_theta; r++)
+        check("jacobian", name, solver, J[r * m_rows + i], want_jac->vals[i]->vals[r]->num, rtol,
+              atol);
+    }
+    /* residuals in the flat layout: target t of node k's block */
+    for (int k = 0; k < w.n_nodes; k++)
+      for (int t = 0; t < n_t; t++)
+        for (int j = 0; j < obs_n[k]; j++) {
+          const int i = n_t * obs_off[k] + t * obs_n[k] + j;
+          const double res = isnan(y[i]) ? 0.0 : (pred[i] - y[i]) / tscale[t];
+          check("residual", name, solver, res, want_res->vals[i]->num, rtol, atol);
+        }
+    int info = 5;
+    for (int c = 0; c < 200 && info == 5; c++) info = jacobian_chunk(20);
+    double got[16];
+    jacobian_get_params(got);
+    if (!(info >= 1 && info <= 4)) {
+      printf("FAIL %s [solver %d]: fit ended with info %d\n", name, solver, info);
+      failures++;
+    }
+    for (int r = 0; r < n_theta; r++)
+      check("theta", name, solver, got[r], want_theta->vals[r]->num, fit_rtol, 0.0);
+    jacobian_free();
+    if (failures == before) printf("ok   %s [solver %d]\n", name, solver);
+  }
+  for (int m = 0; m < ms.n; m++) ot_model_remove(handles[m]);
+  jfree(v);
+}
+
 static int cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 /* Host experiments (jacobian_tree_host): one op-tree node (decay: x = x0, integrate to 1,
@@ -889,6 +1044,29 @@ static void test_shared_op_range(void) {
   }
 }
 
+/* Runs every fit vector in dir (sorted); their count. */
+static int run_fit_dir(const char *dir) {
+  DIR *d = opendir(dir);
+  if (!d) return 0;
+  char *files[64];
+  int n = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) && n < 64) {
+    const size_t len = strlen(e->d_name);
+    if (len > 5 && strcmp(e->d_name + len - 5, ".json") == 0) {
+      files[n] = (char *)malloc(strlen(dir) + len + 2);
+      sprintf(files[n++], "%s/%s", dir, e->d_name);
+    }
+  }
+  closedir(d);
+  qsort(files, (size_t)n, sizeof files[0], cmp);
+  for (int i = 0; i < n; i++) {
+    run_fit_vector(files[i]);
+    free(files[i]);
+  }
+  return n;
+}
+
 int main(void) {
   const char *dir = "tests/conformance";
   DIR *d = opendir(dir);
@@ -912,6 +1090,7 @@ int main(void) {
     run_vector(files[i]);
     free(files[i]);
   }
+  n += run_fit_dir("tests/conformance/fit");
   test_tree_fit();
   test_tree_fit_switch();
   test_tree_fit_host();

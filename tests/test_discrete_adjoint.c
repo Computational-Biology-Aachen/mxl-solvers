@@ -112,7 +112,7 @@ static double loss(const double *k, const double *y0, const double *cot, double 
   double seg_pars[NSEG * NP], pred[NPTS * NTGT];
   fill_pars(k, seg_pars);
   DaTape *tape = NULL;
-  int st = da_forward((intptr_t)model, (intptr_t)jac, (intptr_t)derived, g_method, N, y0,
+  int st = da_forward((intptr_t)model, (intptr_t)jac, (intptr_t)derived, g_method, N, 0.0, y0,
                       NP, NSEG, P->seg_end, seg_pars, NPTS, P->t_points, NTGT, KIND, INDEX, 1, rtol,
                       rtol * 1e-2, 100000, DA_FORWARD_JAC, g_newton, 0.0, pred, &tape);
   if (st != 0) {
@@ -234,7 +234,7 @@ static void check_tape_limit(void) {
   double seg_pars[NSEG * NP], pred[NPTS * NTGT];
   fill_pars(k, seg_pars);
   DaTape *tape = NULL;
-  int st = da_forward((intptr_t)model, (intptr_t)jac, (intptr_t)derived, g_method, N, y0,
+  int st = da_forward((intptr_t)model, (intptr_t)jac, (intptr_t)derived, g_method, N, 0.0, y0,
                       NP, NSEG, P->seg_end, seg_pars, NPTS, P->t_points, NTGT, KIND, INDEX, 1, 1e-6,
                       1e-8, 100000, 0, 1.0, 100.0, pred, &tape);
   printf("tape limit: status %d\n", st);
@@ -256,7 +256,7 @@ static void gradient_with(intptr_t jacobian, double *grad) {
   for (int i = 0; i < NPTS * NTGT; i++) cot[i] = 1.0;
   fill_pars(P->k, seg_pars);
   DaTape *tape = NULL;
-  int st = da_forward((intptr_t)model, jacobian, (intptr_t)derived, g_method, N, P->y0, NP, NSEG,
+  int st = da_forward((intptr_t)model, jacobian, (intptr_t)derived, g_method, N, 0.0, P->y0, NP, NSEG,
                       P->seg_end, seg_pars, NPTS, P->t_points, NTGT, KIND, INDEX, 1, 1e-8, 1e-10,
                       100000, DA_FORWARD_JAC, 1.0, 0.0, pred, &tape);
   if (st == 0) st = da_backward(tape, (intptr_t)adjoint, (intptr_t)derived_grad, NT, cot, grad, lam0);
@@ -438,7 +438,7 @@ static void check_one_sided_jacobian(void) {
       DaTape *tape = NULL;
       int st = da_forward((intptr_t)model_growth, v == 0 ? (intptr_t)jac_growth_symbolic
                                                          : (intptr_t)jac_growth_exact,
-                          0, DA_METHOD_RADAU5, 2, y0, 1, 1, seg_end, pars, 3, t_points, 2, kind,
+                          0, DA_METHOD_RADAU5, 2, 0.0, y0, 1, 1, seg_end, pars, 3, t_points, 2, kind,
                           index, 0, 1e-8, 1e-10, 100000, DA_FORWARD_JAC, 1.0, 0.0, pred[v], &tape);
       da_free(tape);
       if (st != 0) {
@@ -498,7 +498,7 @@ static int sqrt_gradient(int method, const double *cot_xy, double *grad, ModelFn
     cot[2 * j + 1] = cot_xy[1];
   }
   DaTape *tape = NULL;
-  int st = da_forward((intptr_t)f, (intptr_t)jf, 0, method, 2, y0, 2, 1, seg_end,
+  int st = da_forward((intptr_t)f, (intptr_t)jf, 0, method, 2, 0.0, y0, 2, 1, seg_end,
                       pars, 3, t_points, 2, kind, index, 0, 1e-8, 1e-10, 100000, DA_FORWARD_JAC,
                       1.0, 0.0, pred, &tape);
   if (st == 0) st = da_backward(tape, adj, 0, 2, cot, grad, lam0);
@@ -565,7 +565,7 @@ static void check_infinite_vjp_other_row(void) {
   for (int method = DA_METHOD_RADAU5; method <= DA_METHOD_CVODE_BDF; method++) {
     double pred[9], cot[9] = {0, 0, 1, 0, 0, 1, 0, 0, 1}, grad[2] = {NAN, NAN}, lam0[3];
     DaTape *tape = NULL;
-    int st = da_forward((intptr_t)model_three, (intptr_t)jac_three, 0, method, 3, y0, 2, 1,
+    int st = da_forward((intptr_t)model_three, (intptr_t)jac_three, 0, method, 3, 0.0, y0, 2, 1,
                         seg_end, pars, 3, t_points, 3, kind, index, 0, 1e-8, 1e-10, 100000,
                         DA_FORWARD_JAC, 1.0, 0.0, pred, &tape);
     if (st == 0) st = da_backward(tape, (intptr_t)adjoint_three, 0, 2, cot, grad, lam0);

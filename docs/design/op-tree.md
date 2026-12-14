@@ -13,9 +13,9 @@ single implementation behind native analysis runs and behind every C fit (`exp_w
   An Edit is a `SWITCH` op to another model of the table; `ot_models_of` gives the model in
   effect at every op and each node's end model, by which hosts size rows (the op that recorded
   them) and checkpoints (the node's end).
-- **Ops**: a code, an offset into `iargs` and one into `dargs`. Two reserved slots per op, the
-  `TAPE` flag and a tau offset, must be 0 / -1 in Phase 1 (adjoint and delays come later; the
-  `op_tree.h` note on them stays: `SWITCH` doesn't use the tau slot).
+- **Ops**: a code, an offset into `iargs` and one into `dargs`. Two more slots per op, the
+  `TAPE` flag and a tau offset, are used only by taped runs (Phase 2, below): `ot_run` takes
+  neither. `SWITCH` doesn't use the tau slot.
 - A child starts from its parent's final state, so a shared `from` prefix runs once; a failed
   node marks its descendants `OT_SKIPPED`.
 
@@ -64,10 +64,40 @@ single implementation behind native analysis runs and behind every C fit (`exp_w
   (`lstsq([J; L], [-∂f/∂p · P; L · S_pre])`, Householder QR with pivoting, rank deficiency is
   `OT_SINGULAR`), or by integrating them along (`OT_SS_SENS_INTEGRATE`, what fits use).
 
-Phase 2 (adjoints): the VJP of a `SWITCH` is the transpose of its gather, a scatter-add of the
-target's cotangents of x / p into the incoming slots (added names have no incoming slot; their
-default rows feed dθ directly). The tape must record each `SWITCH`'s pre-switch n_y / n_pars to
-size the incoming cotangents.
+## Adjoints (Phase 2)
+
+`ot_run_taped` runs a tree values only and keeps a tape; `ot_backward` then takes one cotangent
+per emitted row (`n_y + n_derived` values of that row's op's model, so the layout changes across a
+`SWITCH`) and returns dθ over the `n_wrt` directions and λ at every root. The split lets a host
+compute its loss, and so the cotangents, from the forward's rows; one tape serves any number of
+backward calls. The backward walks the nodes in reverse preorder (a `from` prefix gets the sum of
+its children's cotangents, so it runs backwards once) and each node's ops in reverse, carrying
+(λ_x, λ_p): the cotangents of the state and of the parameter vector in force. MxlPy's per-op
+VJPs (`adjoint_sensitivities/_tree.py`) are the reference, op by op:
+
+- `INTEGRATE`: the discrete adjoint of its own fresh IVP from the carried state at the op's clock
+  (`da_forward` with `t0`), the op's rows and its end as data points; λ_p gets the gradient over
+  all `n_pars` through the model's `vjp`. A tau offset (`2 n_wrt` doubles, dτ_start/dθ then
+  dτ_end/dθ, host-computed from duration expressions) adds `(λ_after · f_end) dτ_end −
+  (λ_start · f_start) dτ_start`, λ_after without the op's own rows' cotangents; exact to solver
+  tolerance only.
+- `STEADY`: the transposed implicit function theorem with the forward's `[J; L]`:
+  `v = [J; L]^+T μ`, λ_x = Lᵀ v_L, λ_p = −∂f/∂pᵀ v_J. Singular is `OT_SINGULAR`.
+- `SET`: through its value functions' gradients in reverse (variables, `post_fn` at the mid
+  parameters, constants cut, `pre_fn` at the incoming state).
+- `PUSH` / `POP`: a stack of λ_p; `EMIT_STATE`: adds its row's cotangent (a derived one is
+  `OT_UNSUPPORTED`, as MxlPy's).
+- `SWITCH`: the transpose of its gather, a scatter-add of the target's cotangents into the
+  incoming slots; added names' cotangents go into dθ through their default rows.
+- At a root, dθ += Pᵀ λ_p (its P seeds); λ_x is that root's λ.
+
+`OT_FLAG_TAPE` is all or none in v1 (every `INTEGRATE` / `STEADY`); the per-op flag stays for
+partial taping. Solvers: those with a discrete adjoint (RADAU5, LSODA, CVODE BDF / Adams; CVODE
+not where CVODES isn't compiled in, `MXS_NO_CVODES`: radau5.wasm). Tape memory: `max_tape_bytes`
+bounds the `INTEGRATE` tapes held together; above it the forward keeps only each op's start and
+the backward re-records one op at a time (≈ 2× forward cost); one op over the limit alone fails
+its node with `OT_TAPE_TOO_LARGE`. Any failed node makes `ot_backward` return its code
+(`ot_tape_failed_node`): no partial gradient.
 
 ## Fits
 
@@ -116,3 +146,7 @@ vector's `models` lists every model it uses (with its directions), a node's `mod
 model; rows and SET names are by name in the model current at their op, `expected.rc:
 "bad_tree"` a tree `ot_run` must refuse. `tests/conformance/lowering/` holds scenario-level
 name-matching vectors for the hosts' lowering only; the C runner reads the top directory alone.
+`tests/conformance/adjoint/` holds the taped trees: per-row `cotangents` by name (variables and
+derived values), the expected gradient and root λ by the complex step through closed forms, or
+`backward.rc` for a backward that must fail. The C runner also checks cotangentᵀ S of the
+forward-sensitivity run, a second backward, the recompute mode and the flat entry points.

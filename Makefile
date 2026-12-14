@@ -7,7 +7,7 @@ SUNDIALS_INC = -Ic/sundials/include -Ic/sundials/src/sundials
 # Fit drivers: Levenberg-Marquardt (cminpack lmdif / lmder with forward sensitivities) and Adam over
 # the adjoint, all over the experiment layout of fit_experiments.h.
 FIT = c/radau5_wrapper.c c/solver_common.c c/cvodes_wrapper.c c/fit_experiments.c c/fit_wrapper.c \
-	c/jacobian_wrapper.c c/adjoint_wrapper.c c/op_tree.c c/op_tree_host.c c/fit_tree.c $(wildcard c/minpack/*.c)
+	c/jacobian_wrapper.c c/adjoint_wrapper.c c/op_tree.c c/op_tree_host.c c/fit_tree.c c/discrete_adjoint.c $(wildcard c/minpack/*.c)
 INC = -Ic $(SUNDIALS_INC)
 
 .PHONY: test lint asan clean

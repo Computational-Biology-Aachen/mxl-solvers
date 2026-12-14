@@ -20,6 +20,7 @@ typedef struct {
   int n_nodes, parent[64], model[64], flags[64], op_start[64], op_count[64];
   int end_model[64];
   int n_ops, op_code[MAX_N], op_iarg[MAX_N], op_darg[MAX_N], op_model[MAX_N];
+  int op_flags[MAX_N], op_tau[MAX_N]; /* adjoint vectors */
   int n_iargs, iargs[MAX_N];
   int n_dargs;
   double dargs[MAX_N];
@@ -103,10 +104,15 @@ static int fn_idx(const Names *nm, const JVal *v) {
 
 /* Lowers one readable op; names resolve against the model current at it (*cur), which a
  * switch moves on. */
+/* The wrt names of the vector being built (an integrate's `tau` rows are laid out by them). */
+static const JVal *g_wrt = NULL;
+
 static void build_op(Wire *w, const Models *ms, int *cur, const JVal *op) {
   const char *kind = jstr(jget(op, "op"));
   const Names *nm = &ms->nm[*cur];
   const int o = w->n_ops++;
+  w->op_flags[o] = 0;
+  w->op_tau[o] = -1;
   w->op_model[o] = *cur;
   w->op_iarg[o] = w->n_iargs;
   w->op_darg[o] = w->n_dargs;
@@ -131,6 +137,17 @@ static void build_op(Wire *w, const Models *ms, int *cur, const JVal *op) {
     w->iargs[w->n_iargs++] = g->n;
     w->dargs[w->n_dargs++] = jnum(jget(op, "t_end"), NAN);
     for (int i = 0; i < g->n; i++) w->dargs[w->n_dargs++] = g->vals[i]->num;
+    const JVal *tau = jget(op, "tau");
+    if (tau) {
+      /* dτ_start / dθ, then dτ_end / dθ, by wrt name (missing: 0) */
+      w->op_tau[o] = w->n_dargs;
+      const char *ends[2] = {"start", "end"};
+      for (int e = 0; e < 2; e++) {
+        const JVal *d = jget(tau, ends[e]);
+        for (int q = 0; q < g_wrt->n; q++)
+          w->dargs[w->n_dargs++] = jnum(jget(d, g_wrt->vals[q]->str), 0.0);
+      }
+    }
   } else if (strcmp(kind, "steady") == 0) {
     w->op_code[o] = OT_STEADY;
     const char *c = jstr(jget(op, "criterion")), *s = jstr(jget(op, "sens"));
@@ -281,6 +298,7 @@ static void run_vector(const char *path) {
   const int base = model_idx(&ms, jstr(jget(v, "model")));
   const JVal *wrt = jget(v, "wrt");
   const int n_wrt = wrt->n;
+  g_wrt = wrt;
 
   static Wire w;
   build_nodes(jget(v, "nodes"), &ms, base, &w);
@@ -335,7 +353,7 @@ static void run_vector(const char *path) {
   for (int si = 0; si < solvers->n; si++) {
     const int solver = (int)solvers->vals[si]->num;
     OtOptions opt = {solver, jnum(jget(v, "solver_rtol"), 1e-10),
-                     jnum(jget(v, "solver_atol"), 1e-12), 0, n_wrt};
+                     jnum(jget(v, "solver_atol"), 1e-12), 0, n_wrt, 0.0};
     static Got g;
     memset(&g, 0, sizeof g);
     g.ms = &ms, g.op_model = w.op_model, g.end_model = w.end_model, g.n_wrt = n_wrt;
@@ -1034,7 +1052,7 @@ static void test_shared_op_range(void) {
   int parent[2] = {-1, -1}, model[2] = {0, 1}, flags[2] = {1, 1};
   int start[2] = {0, 0}, count[2] = {1, 1}, code[1] = {OT_RESTART}, ia[1] = {0}, da[1] = {0};
   OtTree T = {2, parent, model, flags, start, count, 1, code, NULL, NULL, ia, da, 0, NULL, 0, NULL};
-  OtOptions opt = {0, 1e-8, 1e-8, 0, 0};
+  OtOptions opt = {0, 1e-8, 1e-8, 0, 0, 0.0};
   const int rc = ot_check(M, 2, &T, &opt);
   if (rc != OT_BAD_TREE) {
     printf("FAIL shared op range: ot_check returned %d, expected OT_BAD_TREE\n", rc);
@@ -1067,6 +1085,376 @@ static int run_fit_dir(const char *dir) {
   return n;
 }
 
+/* ------------------------------------------------------------------ */
+/* Adjoint vectors (tests/conformance/adjoint): ot_run_taped + ot_backward */
+/* ------------------------------------------------------------------ */
+
+static int g_recomputed = 0; /* vectors whose backward re-recorded its tapes (all solvers) */
+
+/* The cotangent slot of name in model nm's row: a variable, else n_y + its derived index. */
+static int cot_slot(const Names *nm, const char *name) {
+  for (int i = 0; i < nm->n_y; i++)
+    if (strcmp(conformance_variable(nm->model, i), name) == 0) return i;
+  return nm->n_y + index_of(conformance_derived, nm->model, name);
+}
+
+static int n_derived_of(const Names *nm) {
+  int n = 0;
+  while (conformance_derived(nm->model, n)) n++;
+  return n;
+}
+
+static void run_adjoint_vector(const char *path) {
+  JVal *v = jparse_file(path);
+  if (!v) {
+    printf("FAIL %s: unreadable\n", path);
+    failures++;
+    return;
+  }
+  const char *name = jstr(jget(v, "name"));
+  static Models ms;
+  if (build_models(v, &ms) != 0) {
+    printf("FAIL %s: unknown model\n", name);
+    failures++;
+    jfree(v);
+    return;
+  }
+  const int base = model_idx(&ms, jstr(jget(v, "model")));
+  const JVal *wrt = jget(v, "wrt");
+  const int n_wrt = wrt->n;
+  g_wrt = wrt;
+  static Wire w;
+  build_nodes(jget(v, "nodes"), &ms, base, &w);
+  for (int o = 0; o < w.n_ops; o++)
+    w.op_flags[o] = (w.op_code[o] == OT_INTEGRATE || w.op_code[o] == OT_STEADY) ? OT_FLAG_TAPE : 0;
+  int has_tau = 0;
+  for (int o = 0; o < w.n_ops; o++) has_tau |= w.op_tau[o] >= 0;
+  OtTree T = {w.n_nodes, w.parent, w.model, w.flags, w.op_start, w.op_count, w.n_ops,
+              w.op_code, w.op_flags, w.op_tau, w.op_iarg, w.op_darg, w.n_iargs, w.iargs,
+              w.n_dargs, w.dargs};
+  OtTree F = T; /* the forward-sensitivity run of the same tree */
+  F.op_flags = NULL;
+  F.op_tau = NULL;
+
+  const JVal *roots = jget(v, "roots");
+  static double rx[16][8], rp[16][16], rS[16][64], rP[16][128];
+  static int root_model[16];
+  static size_t root_off[17];
+  OtState states[16];
+  root_off[0] = 0;
+  for (int i = 0, k = 0; i < roots->n; i++, k++) {
+    while (w.parent[k] >= 0) k++;
+    root_model[i] = w.model[k];
+    const Names *nm = &ms.nm[root_model[i]];
+    const JVal *r = roots->vals[i], *x = jget(r, "x"), *p = jget(r, "p");
+    for (int q = 0; q < x->n; q++) rx[i][var_idx(nm, x->keys[q])] = x->vals[q]->num;
+    for (int q = 0; q < p->n; q++) rp[i][par_idx(nm, p->keys[q])] = p->vals[q]->num;
+    memset(rS[i], 0, sizeof rS[i]);
+    memset(rP[i], 0, sizeof rP[i]);
+    for (int q = 0; q < n_wrt; q++) {
+      const int j = par_or_none(nm, wrt->vals[q]->str);
+      if (j >= 0) rP[i][q * nm->n_pars + j] = 1.0;
+    }
+    states[i] = (OtState){rx[i], rp[i], rS[i], rP[i], 0.0, 0.0};
+    root_off[i + 1] = root_off[i] + (size_t)nm->n_y;
+  }
+  OtStart start = {roots->n, states};
+  const JVal *exp = jget(v, "expected"), *solvers = jget(v, "solvers");
+  const JVal *cots = jget(v, "cotangents"), *rows = jget(exp, "rows");
+  const JVal *bw = jget(exp, "backward");
+  const char *want_bw = bw ? jstr(jget(bw, "rc")) : NULL;
+  const double rtol = jnum(jget(v, "rtol"), 1e-6), atol = jnum(jget(v, "atol"), 1e-9);
+  int any_derived = 0, recomputed = 0;
+  for (int si = 0; si < solvers->n; si++) {
+    const int solver = (int)solvers->vals[si]->num;
+    OtOptions opt = {solver, jnum(jget(v, "solver_rtol"), 1e-10),
+                     jnum(jget(v, "solver_atol"), 1e-12), 0, n_wrt, 0.0};
+    static Got g;
+    memset(&g, 0, sizeof g);
+    g.ms = &ms, g.op_model = w.op_model, g.end_model = w.end_model, g.n_wrt = 0;
+    OtSink sink = {&g, on_row, on_node, NULL};
+    const int before = failures;
+    OtTape *tape = NULL;
+    int rc = ot_run_taped(ms.M, ms.n, &T, &start, &opt, &sink, &tape);
+    if (rc != 0) {
+      printf("FAIL %s [solver %d]: ot_run_taped returned %d\n", name, solver, rc);
+      failures++;
+      continue;
+    }
+    /* the forward: statuses and rows (values) */
+    const JVal *status = jget(exp, "status");
+    for (int k = 0; k < status->n; k++) {
+      const char *s = status->vals[k]->str;
+      const int ok = strcmp(s, "ok") == 0 ? g.status[k] == OT_OK
+                     : strcmp(s, "skipped") == 0 ? g.status[k] == OT_SKIPPED
+                                                 : g.status[k] < 0;
+      if (!ok) {
+        printf("FAIL %s [solver %d]: node %d status %d, expected %s\n", name, solver, k,
+               g.status[k], s);
+        failures++;
+      }
+    }
+    if (rows->n != g.n_rows || ot_tape_rows(tape) != g.n_rows) {
+      printf("FAIL %s [solver %d]: %d rows (tape %d), expected %d\n", name, solver, g.n_rows,
+             ot_tape_rows(tape), rows->n);
+      failures++;
+      ot_tape_free(tape);
+      continue;
+    }
+    /* row cotangents, each in its row's op's model */
+    static double cot[4096];
+    size_t off = 0;
+    for (int r = 0; r < rows->n; r++) {
+      const Names *nm = &ms.nm[w.op_model[g.row_op[r]]];
+      const JVal *x = jget(rows->vals[r], "x");
+      char what[128];
+      for (int k = 0; k < x->n; k++) {
+        snprintf(what, sizeof what, "row %d %s", r, x->keys[k]);
+        check(what, name, solver, g.row_x[r * 8 + var_idx(nm, x->keys[k])], x->vals[k]->num,
+              rtol, atol);
+      }
+      const int len = nm->n_y + n_derived_of(nm);
+      memset(cot + off, 0, (size_t)len * sizeof(double));
+      const JVal *c = cots->vals[r];
+      for (int k = 0; k < c->n; k++) {
+        const int slot = cot_slot(nm, c->keys[k]);
+        any_derived |= slot >= nm->n_y;
+        cot[off + slot] = c->vals[k]->num;
+      }
+      off += (size_t)len;
+    }
+    if ((int)off != ot_tape_cot_len(tape)) {
+      printf("FAIL %s [solver %d]: cotangent length %d, tape says %d\n", name, solver, (int)off,
+             ot_tape_cot_len(tape));
+      failures++;
+    }
+    double grad[16], lam[64], grad2[16], lam2[64];
+    rc = ot_backward(tape, cot, grad, lam);
+    if (want_bw) {
+      const int ok = strcmp(want_bw, "unsupported") == 0 ? rc == OT_UNSUPPORTED
+                     : rc < 0 && ot_tape_failed_node(tape) == (int)jnum(jget(bw, "node"), -9);
+      if (!ok) {
+        printf("FAIL %s [solver %d]: ot_backward returned %d (failed node %d), expected %s\n",
+               name, solver, rc, ot_tape_failed_node(tape), want_bw);
+        failures++;
+      }
+      ot_tape_free(tape);
+      if (failures == before) printf("ok   %s [solver %d]\n", name, solver);
+      continue;
+    }
+    if (rc != 0) {
+      printf("FAIL %s [solver %d]: ot_backward returned %d\n", name, solver, rc);
+      failures++;
+      ot_tape_free(tape);
+      continue;
+    }
+    const JVal *eg = jget(exp, "gradient"), *el = jget(exp, "root_lambda");
+    char what[128];
+    for (int q = 0; q < n_wrt; q++) {
+      snprintf(what, sizeof what, "dL/d%s", wrt->vals[q]->str);
+      check(what, name, solver, grad[q], jnum(jget(eg, wrt->vals[q]->str), NAN), rtol, atol);
+    }
+    for (int i = 0; i < el->n; i++) {
+      const Names *nm = &ms.nm[root_model[i]];
+      const JVal *li = el->vals[i];
+      for (int k = 0; k < li->n; k++) {
+        snprintf(what, sizeof what, "root %d λ %s", i, li->keys[k]);
+        check(what, name, solver, lam[root_off[i] + var_idx(nm, li->keys[k])], li->vals[k]->num,
+              rtol, atol);
+      }
+    }
+    /* a second backward over the same tape: the same */
+    rc = ot_backward(tape, cot, grad2, lam2);
+    int same = rc == 0;
+    for (int q = 0; q < n_wrt; q++) same &= grad2[q] == grad[q];
+    for (size_t i = 0; i < root_off[roots->n]; i++) same &= lam2[i] == lam[i];
+    if (!same) {
+      printf("FAIL %s [solver %d]: a second ot_backward differs\n", name, solver);
+      failures++;
+    }
+    const double bytes = ot_tape_bytes(tape);
+    ot_tape_free(tape);
+    /* cotangent^T S of the forward-sensitivity run is the same gradient (no derived
+     * cotangents and fixed boundaries: S alone carries it) */
+    if (!any_derived && !has_tau && n_wrt > 0) {
+      static Got f;
+      memset(&f, 0, sizeof f);
+      f.ms = &ms, f.op_model = w.op_model, f.end_model = w.end_model, f.n_wrt = n_wrt;
+      OtSink fs = {&f, on_row, on_node, NULL};
+      OtOptions fo = opt;
+      if (ot_run(ms.M, ms.n, &F, &start, &fo, &fs) == 0 && f.n_rows == g.n_rows) {
+        size_t o2 = 0;
+        for (int q = 0; q < n_wrt; q++) {
+          double s = 0.0;
+          o2 = 0;
+          for (int r = 0; r < f.n_rows; r++) {
+            const Names *nm = &ms.nm[w.op_model[f.row_op[r]]];
+            for (int i = 0; i < nm->n_y; i++)
+              s += cot[o2 + i] * f.row_S[r * 64 + q * nm->n_y + i];
+            o2 += (size_t)(nm->n_y + n_derived_of(nm));
+          }
+          snprintf(what, sizeof what, "cotangent^T S d%s", wrt->vals[q]->str);
+          check(what, name, solver, grad[q], s, solver == 0 ? 1e-5 : 1e-4, 1e-7);
+        }
+      } else {
+        printf("FAIL %s [solver %d]: the forward-sensitivity run failed\n", name, solver);
+        failures++;
+      }
+    }
+    /* the recompute mode: a limit just under the tapes' total (their buffers' capacity:
+     * one op may still fit by growing to its exact need) */
+    if (bytes > 0) {
+      static Got g2;
+      memset(&g2, 0, sizeof g2);
+      g2.ms = &ms, g2.op_model = w.op_model, g2.end_model = w.end_model;
+      OtSink sink2 = {&g2, on_row, on_node, NULL};
+      opt.max_tape_bytes = bytes * 0.999;
+      rc = ot_run_taped(ms.M, ms.n, &T, &start, &opt, &sink2, &tape);
+      const int rc2 = rc == 0 ? ot_backward(tape, cot, grad2, lam2) : rc;
+      if (rc == 0 && ot_tape_recomputes(tape)) recomputed = 1;
+      if (rc2 == 0) {
+        same = 1;
+        for (int q = 0; q < n_wrt; q++) same &= grad2[q] == grad[q];
+        for (size_t i = 0; i < root_off[roots->n]; i++) same &= lam2[i] == lam[i];
+        if (!same) {
+          printf("FAIL %s [solver %d]: the recompute mode differs\n", name, solver);
+          failures++;
+        }
+      } else if (rc2 != OT_TAPE_TOO_LARGE) {
+        printf("FAIL %s [solver %d]: under a smaller limit: %d\n", name, solver, rc2);
+        failures++;
+      }
+      ot_tape_free(tape);
+      /* one op over the limit alone */
+      opt.max_tape_bytes = 1.0;
+      rc = ot_run_taped(ms.M, ms.n, &T, &start, &opt, &sink2, &tape);
+      if (rc != 0 || ot_backward(tape, cot, grad2, lam2) != OT_TAPE_TOO_LARGE) {
+        printf("FAIL %s [solver %d]: a 1-byte limit isn't OT_TAPE_TOO_LARGE\n", name, solver);
+        failures++;
+      }
+      ot_tape_free(tape);
+    }
+    if (si == 0) {
+      /* the flat entry point: the same gradient */
+      int h[MAX_MODELS];
+      for (int m = 0; m < ms.n; m++) {
+        const OtModel *M = &ms.M[m];
+        intptr_t fns[8], grads[8];
+        for (int f = 0; f < M->n_fns; f++) {
+          fns[f] = (intptr_t)M->fns[f].fn;
+          grads[f] = (intptr_t)M->fns[f].grad;
+        }
+        h[m] = ot_model_add(M->n_y, M->n_pars, (intptr_t)M->rhs, (intptr_t)M->jac, M->n_dir_p,
+                            M->dir_par, (intptr_t)M->aug_direct, (intptr_t)M->aug_general,
+                            M->n_link, M->link, M->n_fns, fns, grads, M->n_derived,
+                            (intptr_t)M->derived, (intptr_t)M->derived_grad);
+        ot_model_set_vjp(h[m], (intptr_t)M->vjp);
+      }
+      static double fx[64], fp[64], fP[512];
+      int ix = 0, ip = 0;
+      for (int i = 0; i < roots->n; i++) {
+        const Names *nm = &ms.nm[root_model[i]];
+        memcpy(fx + ix, rx[i], (size_t)nm->n_y * sizeof(double));
+        memcpy(fp + ip, rp[i], (size_t)nm->n_pars * sizeof(double));
+        memcpy(fP + ip * n_wrt, rP[i], (size_t)nm->n_pars * n_wrt * sizeof(double));
+        ix += nm->n_y;
+        ip += nm->n_pars;
+      }
+      rc = ot_run_tree_taped(ms.n, h, w.n_nodes, w.parent, w.model, w.flags, w.op_start,
+                             w.op_count, w.n_ops, w.op_code, w.op_flags, w.op_tau, w.op_iarg,
+                             w.op_darg, w.n_iargs, w.iargs, w.n_dargs, w.dargs, fx, fp, fP, NULL,
+                             solver, opt.rtol, opt.atol, 0, n_wrt, 0.0);
+      same = rc == 0 && ot_result_rows() == g.n_rows && ot_tape_cot_len_flat() == (int)off &&
+             ot_backward_flat(cot, grad2, lam2) == 0;
+      for (int q = 0; same && q < n_wrt; q++) same &= grad2[q] == grad[q];
+      for (size_t i = 0; same && i < root_off[roots->n]; i++) same &= lam2[i] == lam[i];
+      ot_tape_free_flat();
+      ot_result_free();
+      for (int m = 0; m < ms.n; m++) ot_model_remove(h[m]);
+      if (!same) {
+        printf("FAIL %s: ot_run_tree_taped differs from ot_run_taped (rc %d)\n", name, rc);
+        failures++;
+      }
+    }
+    if (failures == before) printf("ok   %s [solver %d]\n", name, solver);
+  }
+  g_recomputed += recomputed;
+  jfree(v);
+}
+
+/* Runs every adjoint vector in dir (sorted); their count. */
+static int run_adjoint_dir(const char *dir) {
+  DIR *d = opendir(dir);
+  if (!d) return 0;
+  char *files[64];
+  int n = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) && n < 64) {
+    const size_t len = strlen(e->d_name);
+    if (len > 5 && strcmp(e->d_name + len - 5, ".json") == 0) {
+      files[n] = (char *)malloc(strlen(dir) + len + 2);
+      sprintf(files[n++], "%s/%s", dir, e->d_name);
+    }
+  }
+  closedir(d);
+  qsort(files, (size_t)n, sizeof files[0], cmp);
+  for (int i = 0; i < n; i++) {
+    run_adjoint_vector(files[i]);
+    free(files[i]);
+  }
+  if (n > 0 && g_recomputed == 0) {
+    printf("FAIL adjoint vectors: none exercised the recompute mode\n");
+    failures++;
+  }
+  return n;
+}
+
+/* Taped runs reject what they can't differentiate (OT_UNSUPPORTED): an explicit solver, a
+ * tree with some INTEGRATE untaped (all or none), a model without vjp; ot_run takes no
+ * OT_FLAG_TAPE. */
+static void test_taped_checks(void) {
+  OtModel M;
+  const int dir[1] = {0};
+  conformance_model("decay", 1, dir, &M);
+  const int parent[1] = {-1}, model[1] = {0}, flags[1] = {OT_NODE_RECORD}, start[1] = {0},
+            count[3] = {3};
+  const int code[3] = {OT_RESTART, OT_INTEGRATE, OT_INTEGRATE};
+  int op_flags[3] = {0, OT_FLAG_TAPE, OT_FLAG_TAPE};
+  const int iarg[3] = {0, 0, 1}, darg[3] = {0, 0, 1}, iargs[2] = {0, 0};
+  const double dargs[2] = {1.0, 2.0};
+  OtTree T = {1, parent, model, flags, start, count, 3, code, op_flags, NULL, iarg, darg,
+              2, iargs, 2, dargs};
+  double x[1] = {1.0}, p[3] = {0.5, 2.0, 0.0};
+  OtState st = {x, p, NULL, NULL, 0.0, 0.0};
+  OtStart s0 = {1, &st};
+  OtOptions opt = {SOLVER_RADAU5, 1e-8, 1e-10, 0, 1, 0.0};
+  OtTape *tape = NULL;
+  struct {
+    const char *what;
+    int want;
+  } cases[5] = {{"taped", 0},
+                {"DOP853", OT_UNSUPPORTED},
+                {"mixed flags", OT_UNSUPPORTED},
+                {"no vjp", OT_UNSUPPORTED},
+                {"ot_run with flags", OT_UNSUPPORTED}};
+  for (int c = 0; c < 5; c++) {
+    OtModel N = M;
+    opt.solver_id = c == 1 ? SOLVER_DOP853 : SOLVER_RADAU5;
+    op_flags[2] = c == 2 ? 0 : OT_FLAG_TAPE;
+    if (c == 3) N.vjp = NULL;
+    const int rc = c == 4 ? ot_run(&N, 1, &T, &s0, &opt, NULL)
+                          : ot_run_taped(&N, 1, &T, &s0, &opt, NULL, &tape);
+    ot_tape_free(tape);
+    tape = NULL;
+    if (rc != cases[c].want) {
+      printf("FAIL taped checks (%s): %d, expected %d\n", cases[c].what, rc, cases[c].want);
+      failures++;
+    } else {
+      printf("ok   taped checks (%s)\n", cases[c].what);
+    }
+  }
+}
+
 int main(void) {
   const char *dir = "tests/conformance";
   DIR *d = opendir(dir);
@@ -1091,10 +1479,12 @@ int main(void) {
     free(files[i]);
   }
   n += run_fit_dir("tests/conformance/fit");
+  n += run_adjoint_dir("tests/conformance/adjoint");
   test_tree_fit();
   test_tree_fit_switch();
   test_tree_fit_host();
   test_shared_op_range();
+  test_taped_checks();
   if (n == 0) {
     printf("FAIL no vectors\n");
     failures++;

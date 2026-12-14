@@ -1368,9 +1368,10 @@ static void run_adjoint_vector(const char *path) {
              ot_backward_flat(cot, grad2, lam2) == 0;
       for (int q = 0; same && q < n_wrt; q++) same &= grad2[q] == grad[q];
       for (size_t i = 0; same && i < root_off[roots->n]; i++) same &= lam2[i] == lam[i];
-      ot_tape_free_flat();
       ot_result_free();
+      /* removing one of its handles frees the tape it borrows from */
       for (int m = 0; m < ms.n; m++) ot_model_remove(h[m]);
+      same &= ot_backward_flat(cot, grad2, lam2) == OT_BAD_TREE;
       if (!same) {
         printf("FAIL %s: ot_run_tree_taped differs from ot_run_taped (rc %d)\n", name, rc);
         failures++;

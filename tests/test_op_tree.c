@@ -1043,6 +1043,119 @@ static void test_tree_fit_host(void) {
   ot_model_remove(h);
 }
 
+/* Re-entrant host experiments (op-tree.md "Fits"): the host condition runs the executor
+ * itself (ot_run_tree with forward sensitivities: decay from x0 = 2, observed at t = 0.5 and
+ * 1.5) inside the tree fit's callback. The fit's iterates must be bit-identical to the same fit
+ * fed the recorded host results without any nested run: a nested run that clobbered fit state
+ * (a file-static of the forward path, the session, the tree problem) would change them.
+ * A host condition failing mid-fit is a rejected step, not the end of the fit. */
+#define REENT_MAX 4096
+static int g_reent_mode; /* 0 nested executor run, 1 replay, 2 nested + fail once */
+static int g_reent_n, g_reent_handle, g_reent_fail_at, g_reent_bad;
+static double g_reent_theta[REENT_MAX], g_reent_res[REENT_MAX][2], g_reent_jac[REENT_MAX][2];
+static int g_reent_want[REENT_MAX], g_reent_rc[REENT_MAX];
+
+/* The nested run: x(t) and dx/dk at t = 0.5, 1.5 for decay at k (natural θ). */
+static int reent_nested(double k, double *res, double *jac) {
+  int code[4] = {OT_SET, OT_RESTART, OT_INTEGRATE, OT_EMIT};
+  int iargs[11] = {-1, 0, 0, 0, 0, 0, 0, 1, 0, 2};
+  int iarg[4] = {0, 9, 9, 9}, darg[4] = {0, 0, 0, 3};
+  double dargs[4] = {2.0, 0.5, 1.5, NAN};
+  int start[1] = {0}, count[1] = {4}, parent[1] = {-1}, model[1] = {0}, flags[1] = {OT_NODE_RECORD};
+  double rx[1] = {4.0}, rp[3] = {k, 2.0, 0.0}, rS[1] = {0.0}, rP[3] = {1.0, 0.0, 0.0};
+  double off[1] = {0.0};
+  int rc = ot_run_tree(1, &g_reent_handle, 1, parent, model, flags, start, count, 4, code, NULL,
+                       NULL, iarg, darg, 10, iargs, 4, dargs, rx, rp, rS, rP, off,
+                       SOLVER_RADAU5, 1e-10, 1e-12, 0, 1);
+  if (rc != 0 || ot_result_rows() != 2) return 1;
+  double x[2], S[2];
+  ot_result_get_rows(NULL, NULL, NULL, NULL, x, NULL, S, NULL);
+  const double k_true = 0.7;
+  res[0] = x[0] - 2.0 * exp(-k_true * 0.5);
+  res[1] = x[1] - 2.0 * exp(-k_true * 1.5);
+  if (jac) {
+    jac[0] = S[0];
+    jac[1] = S[1];
+  }
+  return 0;
+}
+
+static int reent_host(int exp, int n_theta, const double *theta, int want_jac, double *res,
+                      double *jac) {
+  if (exp != 0 || n_theta != 1 || g_reent_n >= REENT_MAX) return 1;
+  const int i = g_reent_n++;
+  if (g_reent_mode == 1) {
+    /* replay: same call sequence, same θ bit for bit */
+    if (memcmp(&g_reent_theta[i], &theta[0], sizeof(double)) != 0 || g_reent_want[i] != want_jac)
+      g_reent_bad++;
+    res[0] = g_reent_res[i][0];
+    res[1] = g_reent_res[i][1];
+    if (want_jac) {
+      jac[0] = g_reent_jac[i][0];
+      jac[1] = g_reent_jac[i][1];
+    }
+    return g_reent_rc[i];
+  }
+  int rc = (g_reent_mode == 2 && i == g_reent_fail_at) ? 1 : reent_nested(theta[0], res, want_jac ? jac : NULL);
+  g_reent_theta[i] = theta[0];
+  g_reent_want[i] = want_jac;
+  g_reent_rc[i] = rc;
+  g_reent_res[i][0] = res[0];
+  g_reent_res[i][1] = res[1];
+  g_reent_jac[i][0] = want_jac ? jac[0] : 0.0;
+  g_reent_jac[i][1] = want_jac ? jac[1] : 0.0;
+  return rc;
+}
+
+static void test_tree_fit_host_reentrant(void) {
+  const double x0 = 2.0;
+  const int dir0[1] = {0};
+  int h = handle_of("decay", 1, dir0);
+  g_reent_handle = handle_of("decay", 1, dir0);
+  /* the tree node: decay at k observed at t = 1 (data from k = 0.7) */
+  int code[4] = {OT_SET, OT_RESTART, OT_INTEGRATE, OT_EMIT};
+  int iargs[10] = {-1, 0, 0, 0, 0, 0, 0, 1, 0, 1};
+  int iarg[4] = {0, 9, 9, 9}, darg[4] = {0, 0, 0, 2};
+  double dargs[3] = {1.0, 1.0, NAN};
+  int start[1] = {0}, count[1] = {4}, parent[1] = {-1}, model[1] = {0};
+  double rx[1] = {4.0}, rp[3] = {0.3, x0, 0.0}, th0[1] = {0.3}, sc[1] = {1.0};
+  double data[1] = {x0 * exp(-0.7)};
+  int ti[1] = {0}, lg[1] = {1}, kind[1] = {TARGET_STATE}, tidx[1] = {0}, off[1] = {0}, n[1] = {1};
+  int host_m[1] = {2};
+  double out[3][1];
+  int info[3], calls[3];
+  for (int mode = 0; mode < 3; mode++) {
+    g_reent_mode = mode;
+    g_reent_n = 0;
+    g_reent_bad = 0;
+    g_reent_fail_at = 3; /* a trial point of the first chunk, past the start evaluation */
+    jacobian_tree_host(1, host_m, (intptr_t)reent_host);
+    int rc = jacobian_init_tree(1, &h, 1, parent, model, start, count, 4, code, NULL, NULL, iarg,
+                                darg, 10, iargs, 3, dargs, rx, rp, 1, th0, ti, lg, 1, kind, tidx,
+                                sc, off, n, 1, data, SOLVER_RADAU5, 1e-10, 1e-12, -1.0, 0);
+    info[mode] = -100 + rc;
+    if (rc == 0) {
+      info[mode] = 5;
+      for (int c = 0; c < 100 && info[mode] == 5; c++) info[mode] = jacobian_chunk(20);
+      jacobian_get_params(out[mode]);
+    }
+    calls[mode] = g_reent_n;
+    jacobian_free();
+  }
+  tree_fit_check("tree fit host re-entrant: converges to k = 0.7",
+                 info[0] >= 1 && info[0] <= 4 && fabs(out[0][0] - 0.7) / 0.7 < 1e-6);
+  tree_fit_check("tree fit host re-entrant: bit-identical to the replayed fit",
+                 info[1] == info[0] && calls[1] == calls[0] && g_reent_bad == 0 &&
+                     memcmp(out[0], out[1], sizeof(double)) == 0);
+  /* mode 2 ran last: g_reent_* hold its record */
+  int rejected = g_reent_n > g_reent_fail_at && g_reent_rc[g_reent_fail_at] != 0;
+  tree_fit_check("tree fit host re-entrant: a failing call mid-fit is a rejected step",
+                 rejected && info[2] >= 1 && info[2] <= 4 && fabs(out[2][0] - 0.7) / 0.7 < 1e-6);
+  ot_model_remove(g_reent_handle);
+  ot_model_remove(h);
+}
+#undef REENT_MAX
+
 /* Two nodes sharing one op range (here in different models) are rejected: rows are sized by
  * their op's model, which a shared op can't have for both. */
 static void test_shared_op_range(void) {
@@ -1481,6 +1594,7 @@ int main(void) {
   test_tree_fit();
   test_tree_fit_switch();
   test_tree_fit_host();
+  test_tree_fit_host_reentrant();
   test_shared_op_range();
   test_taped_checks();
   if (n == 0) {

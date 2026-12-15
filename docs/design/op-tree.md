@@ -122,16 +122,38 @@ node may observe across a `SWITCH`. A target a stage's model lacks is skipped in
 non-finite prediction; data of a target that no row of the node has is `-3` at init. A start that fails returns -9 and names the
 experiment. This replaces `EXP_PENALTY` (kept only for the adjoint path).
 
-Host experiments (`jacobian_tree_host`, then `jacobian_init_tree`): a fit condition the executor
-can't run (in MxlPy: an edit inside a `from` chain, any moving step boundary: the
-fit's wire keeps every `t_end` fixed while θ moves, so op_tau rows are exact at θ0 only)
-stays in the C
-session as a function the host implements. It returns the condition's residual rows and, when
+Host experiments (`jacobian_tree_host`, then `jacobian_init_tree`): a fit condition the fit's
+wire can't hold (in MxlPy: an edit inside a `from` chain; any moving step boundary, since the
+wire keeps every `t_end` fixed while θ moves, so op_tau rows are exact at θ0 only) stays in the
+C session as a function the host implements. It returns the condition's residual rows and, when
 asked, their Jacobian w.r.t. natural θ (the log chain is applied in C); its rows follow the data
 rows. A nonzero return or a non-finite value is a failed experiment like a failed node (a
 rejected step; at the start -9, named `n_nodes + h`). Priors, bounds, the cancel hook and the
 rejection cap stay in C, so mixing engines doesn't change the loop. Natively the function is a
 pointer (a ctypes callback in MxlPy), in wasm a table index.
+
+A moving condition is re-lowered by the host at every trial θ: it binds the durations (and every
+fitted parameter) at θ, re-partitions the observation times into ops, writes the exact dτ/dθ
+rows (`op_tau`) and runs the condition through the executor's forward sensitivities from inside
+the callback. Only the C executor computes it, so MxlPy and mxlweb-core get the same numbers.
+Re-entrancy contract:
+
+- A callback may run the executor (`ot_run`, the flat `ot_run_tree` values and forward path) on
+  the same library or wasm instance. The fit calls host experiments only after its own tree run
+  has finished. Every file-static of the forward path (`solver_common.c`'s output buffer,
+  `g_model_fn`, the grid, `radau5_wrapper.c`'s `g_lsoda_rpar`, the CVODE wrapper's state) is
+  set up per solve and holds nothing across the callback; the fit's own state is the session
+  (`g_jac`, its `TreeProblem`, which copies its models by value) and lmder's frame. `g_res` (the
+  flat result) belongs to the nested run. `tests/test_op_tree.c` checks that a fit whose host
+  runs the executor has bit-identical iterates to the same fit replaying the recorded results.
+- It must not call `jacobian_init*`, `jacobian_tree_host`, `jacobian_set_*`, the taped flat API
+  (`ot_run_tree_taped`, `ot_backward_flat`), the adjoint or fit wrappers, nor remove a model
+  handle the fit uses (adding one is fine).
+- It never unwinds through C frames: hosts catch their own exceptions and return nonzero (a
+  rejected step). There is no "in callback" flag, which an unwinding callback would leave set.
+- An observation exactly on a moving step end reads the left limit (the executor's convention),
+  a deliberate difference from PEtab v2's right limit; its Jacobian is the left one-sided
+  derivative there.
 
 ## Design entry (for docs/DESIGN.md)
 

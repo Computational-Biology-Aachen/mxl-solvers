@@ -1461,6 +1461,7 @@ static void run_adjoint_vector(const char *path) {
         ot_model_set_vjp(h[m], (intptr_t)M->vjp);
       }
       static double fx[64], fp[64], fP[512];
+      int tid = -1;
       int ix = 0, ip = 0;
       for (int i = 0; i < roots->n; i++) {
         const Names *nm = &ms.nm[root_model[i]];
@@ -1473,15 +1474,15 @@ static void run_adjoint_vector(const char *path) {
       rc = ot_run_tree_taped(ms.n, h, w.n_nodes, w.parent, w.model, w.flags, w.op_start,
                              w.op_count, w.n_ops, w.op_code, w.op_flags, w.op_tau, w.op_iarg,
                              w.op_darg, w.n_iargs, w.iargs, w.n_dargs, w.dargs, fx, fp, fP, NULL,
-                             solver, opt.rtol, opt.atol, 0, n_wrt, 0.0);
-      same = rc == 0 && ot_result_rows() == g.n_rows && ot_tape_cot_len_flat() == (int)off &&
-             ot_backward_flat(cot, grad2, lam2) == 0;
+                             solver, opt.rtol, opt.atol, 0, n_wrt, 0.0, &tid);
+      same = rc == 0 && tid >= 0 && ot_result_rows() == g.n_rows &&
+             ot_tape_cot_len_flat(tid) == (int)off && ot_backward_flat(tid, cot, grad2, lam2) == 0;
       for (int q = 0; same && q < n_wrt; q++) same &= grad2[q] == grad[q];
       for (size_t i = 0; same && i < root_off[roots->n]; i++) same &= lam2[i] == lam[i];
       ot_result_free();
       /* removing one of its handles frees the tape it borrows from */
       for (int m = 0; m < ms.n; m++) ot_model_remove(h[m]);
-      same &= ot_backward_flat(cot, grad2, lam2) == OT_BAD_TREE;
+      same &= ot_backward_flat(tid, cot, grad2, lam2) == OT_BAD_TREE;
       if (!same) {
         printf("FAIL %s: ot_run_tree_taped differs from ot_run_taped (rc %d)\n", name, rc);
         failures++;
@@ -1566,6 +1567,127 @@ static void test_taped_checks(void) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* Flat tapes: several live, addressed by id, under a global budget     */
+/* ------------------------------------------------------------------ */
+static OtModel g_flat_decay;
+
+static int flat_decay_handle(void) {
+  const OtModel *M = &g_flat_decay;
+  intptr_t fns[8], grads[8];
+  for (int f = 0; f < M->n_fns; f++) {
+    fns[f] = (intptr_t)M->fns[f].fn;
+    grads[f] = (intptr_t)M->fns[f].grad;
+  }
+  const int h = ot_model_add(M->n_y, M->n_pars, (intptr_t)M->rhs, (intptr_t)M->jac, M->n_dir_p,
+                             M->dir_par, (intptr_t)M->aug_direct, (intptr_t)M->aug_general,
+                             M->n_link, M->link, M->n_fns, fns, grads, M->n_derived,
+                             (intptr_t)M->derived, (intptr_t)M->derived_grad);
+  ot_model_set_vjp(h, (intptr_t)M->vjp);
+  return h;
+}
+
+/* decay x' = -k x from x = 1 on handle h: rows (x, kx) at 0.25, 0.5, 1, 2, 3; d/dk. */
+static int flat_decay_run(int h, double k, double max_tape_bytes, int *id) {
+  static const int parent[1] = {-1}, model[1] = {0}, flags[1] = {OT_NODE_RECORD},
+                   start[1] = {0}, count[1] = {4};
+  static const int code[4] = {OT_RESTART, OT_INTEGRATE, OT_INTEGRATE, OT_EMIT};
+  static const int op_flags[4] = {0, OT_FLAG_TAPE, OT_FLAG_TAPE, 0};
+  static const int iarg[4] = {0, 0, 1, 0}, darg[4] = {0, 0, 4, 7}, iargs[2] = {3, 2};
+  static const double dargs[8] = {1.0, 0.25, 0.5, 1.0, 3.0, 2.0, 3.0, 0.0};
+  const double x[1] = {1.0}, p[3] = {k, 1.0, 0.0}, P[3] = {1.0, 0.0, 0.0};
+  return ot_run_tree_taped(1, &h, 1, parent, model, flags, start, count, 4, code, op_flags, NULL,
+                           iarg, darg, 2, iargs, 8, dargs, x, p, P, NULL, SOLVER_RADAU5, 1e-8,
+                           1e-10, 0, 1, max_tape_bytes, id);
+}
+
+/* The backward of tape id with cotangents 1, 2, ...: 0 or its code. */
+static int flat_decay_backward(int id, double *grad, double *lam) {
+  double cot[64];
+  const int n = ot_tape_cot_len_flat(id);
+  for (int i = 0; i < n && i < 64; i++) cot[i] = 1.0 + i;
+  return n > 64 ? -1 : ot_backward_flat(id, cot, grad, lam);
+}
+
+static void flat_check(int ok, const char *what) {
+  if (ok) {
+    printf("ok   flat tapes: %s\n", what);
+  } else {
+    printf("FAIL flat tapes: %s\n", what);
+    failures++;
+  }
+}
+
+static void test_flat_tapes(void) {
+  const int dir[1] = {0};
+  conformance_model("decay", 1, dir, &g_flat_decay);
+  const double big = 1e9;
+  const int ha = flat_decay_handle(), hb = flat_decay_handle();
+  /* each alone */
+  double ga, la, gb, lb, bytes_a, bytes_b;
+  int a = -1, b = -1;
+  int ok = flat_decay_run(ha, 0.5, big, &a) == 0 && a >= 0 &&
+           ot_tape_cot_len_flat(a) == 10 && flat_decay_backward(a, &ga, &la) == 0;
+  bytes_a = ot_tape_bytes_flat(a);
+  ot_tape_free_flat(a);
+  ok &= flat_decay_run(hb, 0.8, big, &b) == 0 && b > a && flat_decay_backward(b, &gb, &lb) == 0;
+  bytes_b = ot_tape_bytes_flat(b);
+  ot_tape_free_flat(b);
+  ok &= bytes_a > 0 && bytes_b > 0 && ga != 0.0 && gb != 0.0;
+  flat_check(ok, "a tape alone");
+
+  /* interleaved: run A, run B, backward A, backward B */
+  double g2, l2;
+  ok = flat_decay_run(ha, 0.5, big, &a) == 0 && flat_decay_run(hb, 0.8, big, &b) == 0 && b > a;
+  ok &= flat_decay_backward(a, &g2, &l2) == 0 && g2 == ga && l2 == la;
+  ok &= flat_decay_backward(b, &g2, &l2) == 0 && g2 == gb && l2 == lb;
+  ok &= ot_tape_bytes_flat(a) == bytes_a && ot_tape_bytes_flat(b) == bytes_b;
+  flat_check(ok, "two interleaved tapes are bit-equal to each alone");
+
+  /* removing A's handle frees A only */
+  ot_model_remove(ha);
+  ok = flat_decay_backward(a, &g2, &l2) == OT_BAD_TREE && ot_tape_cot_len_flat(a) == 0;
+  ok &= flat_decay_backward(b, &g2, &l2) == 0 && g2 == gb && l2 == lb;
+  flat_check(ok, "ot_model_remove frees the tapes of its handle only");
+
+  /* freeing twice, an unknown id: no-ops */
+  ot_tape_free_flat(b);
+  ot_tape_free_flat(b);
+  ot_tape_free_flat(12345);
+  ot_tape_free_flat(-1);
+  ok = flat_decay_backward(b, &g2, &l2) == OT_BAD_TREE && ot_tape_failed_node_flat(b) == -1 &&
+       ot_tape_bytes_flat(b) == 0.0 && ot_tape_cot_len_flat(b) == 0;
+  ok &= ot_backward_flat(12345, NULL, &g2, NULL) == OT_BAD_TREE &&
+        ot_tape_failed_node_flat(12345) == -1 && ot_tape_bytes_flat(12345) == 0.0 &&
+        ot_tape_cot_len_flat(12345) == 0;
+  flat_check(ok, "a freed or unknown id");
+
+  /* a failed run (an op over a 1-byte limit) still has its id; no tape: -1 */
+  int f = -1, none = 7;
+  ok = flat_decay_run(hb, 0.8, 1.0, &f) == 0 && f > b && ot_tape_failed_node_flat(f) == 0 &&
+       flat_decay_backward(f, &g2, &l2) == OT_TAPE_TOO_LARGE;
+  ot_tape_free_flat(f);
+  ok &= flat_decay_run(ha, 0.8, big, &none) == OT_BAD_TREE && none == -1;
+  flat_check(ok, "a failed run returns its id, no tape gives -1");
+
+  /* the budget: A holds most of it, B gets the rest and takes the recompute mode */
+  const double budget = bytes_a + 0.5 * bytes_b;
+  ok = flat_decay_run(hb, 0.5, budget, &a) == 0 && ot_tape_bytes_flat(a) == bytes_a;
+  ok &= flat_decay_run(hb, 0.8, budget, &b) == 0 && ot_tape_bytes_flat(b) < bytes_b;
+  ok &= flat_decay_backward(b, &g2, &l2) == 0 && fabs(g2 - gb) <= 1e-12 * fabs(gb) &&
+        fabs(l2 - lb) <= 1e-12 * fabs(lb);
+  ok &= flat_decay_backward(a, &g2, &l2) == 0 && g2 == ga;
+  /* freed bytes return to the budget */
+  ot_tape_free_flat(a);
+  ot_tape_free_flat(b);
+  ok &= flat_decay_run(hb, 0.8, budget, &b) == 0 && ot_tape_bytes_flat(b) == bytes_b;
+  flat_check(ok, "a global budget: the second tape recomputes, same gradient");
+
+  /* ot_model_clear frees every tape */
+  ot_model_clear();
+  flat_check(ot_backward_flat(b, NULL, &g2, NULL) == OT_BAD_TREE, "ot_model_clear frees all");
+}
+
 int main(void) {
   const char *dir = "tests/conformance";
   DIR *d = opendir(dir);
@@ -1597,6 +1719,7 @@ int main(void) {
   test_tree_fit_host_reentrant();
   test_shared_op_range();
   test_taped_checks();
+  test_flat_tapes();
   if (n == 0) {
     printf("FAIL no vectors\n");
     failures++;

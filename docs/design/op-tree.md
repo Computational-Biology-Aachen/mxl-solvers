@@ -110,6 +110,19 @@ the backward re-records one op at a time (≈ 2× forward cost); one op over the
 its node with `OT_TAPE_TOO_LARGE`. Any failed node makes `ot_backward` return its code
 (`ot_tape_failed_node`): no partial gradient.
 
+The flat entry point keeps any number of live tapes, addressed by id: `ot_run_tree_taped` returns
+an int32 id (increasing, never reused within the process; -1 if no tape was made, while a run
+whose nodes failed keeps its tape and id), and `ot_backward_flat`, `ot_tape_*_flat` take it (an
+unknown or freed id: `OT_BAD_TREE` / -1 / 0; freeing it is a no-op). A run frees no other tape;
+`ot_tape_free_flat(id)` does, and so does removing a handle the tape was run with
+(`ot_model_remove`: tapes borrow the handles' arrays; `ot_model_clear` frees all). The tape table
+grows as needed and, like the model slots, is the caller's to lock. There `max_tape_bytes` is a
+library-wide budget (hosts pass 1 GiB by default): C sums the bytes of the live tapes
+(`ot_tape_bytes`, counted when a tape is stored and dropped when it is freed), and a new tape may
+hold `max(0, max_tape_bytes − live)` (`ot_run_taped_held`). Above its share it takes the recompute
+mode above, at worst from its first op; each op's own tape is still bounded by `max_tape_bytes`
+alone, and the transient op tape of a recomputing backward isn't counted.
+
 ## Fits
 
 A failed evaluation (a failed node, a non-finite model value) is a rejected step: its residuals

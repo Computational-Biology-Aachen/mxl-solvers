@@ -184,6 +184,9 @@ literal `iargs` / `dargs`, `tau` = dτ_start, dτ_end / dθ of a moving boundary
 node's `outputs` are the output times a host keeps per EMIT / EMIT_STATE: every stage is
 recorded; it integrates on its own clock from 0 and its times are shifted by the previous
 stages' ends; a later stage's first row (on the earlier stage's end) is dropped; a child
-starts at its parent's end offset; an unrecorded `from` parent keeps none. Floats compare with
+starts at its parent's end offset; an unrecorded `from` parent keeps none. A protocol step
+without `tEval` records its `points` + 1 evenly spaced times from its start to its end (as the
+values path does); forward / adjoint INTEGRATEs record their start too, and a time recorded
+twice (a step's end, the next step's start) is kept once. Floats compare with
 `rtol` (1e-12), except roots with a `from_call` (at the solver's tolerance); the rest exactly.
 A host whose models are compiled in another order maps them to `definitions` by their edits.

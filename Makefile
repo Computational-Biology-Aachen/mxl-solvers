@@ -84,19 +84,21 @@ build/test_op_tree: tests/test_op_tree.c tests/json_min.h $(SOLVERS) $(SUNDIALS)
 
 # Every test again under AddressSanitizer + UndefinedBehaviorSanitizer (leaks, out-of-bounds
 # reads and writes, overflow), from separate objects so the plain build stays untouched.
+# The sanitizer compiler: clang unless given (`make asan ASAN_CC=gcc`).
+ASAN_CC ?= clang
 ASAN_FLAGS = -std=gnu17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 asan:
 	mkdir -p build/asan
-	$(CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_solvers tests/test_solvers.c $(SOLVERS) $(SUNDIALS) -lm
-	$(CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_problems tests/test_problems.c $(SOLVERS) $(SUNDIALS) -lm
-	$(CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_wrappers tests/test_wrappers.c $(SOLVERS) $(WRAPPERS) -lm
-	$(CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_linalg tests/test_linalg.c c/decsol.c c/mxs_lapack.c c/libf2c_stubs.c -lm
-	$(CC) $(ASAN_FLAGS) -w -Ic/minpack -Itests -o build/asan/test_minpack tests/test_minpack.c $(MINPACK_TESTS) $(MINPACK) -lm
-	$(CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_fit tests/test_fit.c $(SOLVERS) $(SUNDIALS) $(FIT) -lm
-	$(CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_cvodes tests/test_cvodes.c $(SOLVERS) $(SUNDIALS) $(CVODES) -lm
-	$(CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_discrete_adjoint tests/test_discrete_adjoint.c $(SOLVERS) \
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_solvers tests/test_solvers.c $(SOLVERS) $(SUNDIALS) -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_problems tests/test_problems.c $(SOLVERS) $(SUNDIALS) -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_wrappers tests/test_wrappers.c $(SOLVERS) $(WRAPPERS) -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_linalg tests/test_linalg.c c/decsol.c c/mxs_lapack.c c/libf2c_stubs.c -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w -Ic/minpack -Itests -o build/asan/test_minpack tests/test_minpack.c $(MINPACK_TESTS) $(MINPACK) -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_fit tests/test_fit.c $(SOLVERS) $(SUNDIALS) $(FIT) -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_cvodes tests/test_cvodes.c $(SOLVERS) $(SUNDIALS) $(CVODES) -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_discrete_adjoint tests/test_discrete_adjoint.c $(SOLVERS) \
 		$(SUNDIALS) $(DISCRETE) -lm
-	$(CC) $(ASAN_FLAGS) -w $(INC) -Ic/minpack -Itests -o build/asan/test_op_tree tests/test_op_tree.c $(SOLVERS) $(SUNDIALS) $(OPTREE) -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -Ic/minpack -Itests -o build/asan/test_op_tree tests/test_op_tree.c $(SOLVERS) $(SUNDIALS) $(OPTREE) -lm
 	./build/asan/test_solvers > /dev/null
 	./build/asan/test_problems > /dev/null
 	./build/asan/test_wrappers > /dev/null

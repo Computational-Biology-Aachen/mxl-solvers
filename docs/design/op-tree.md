@@ -163,3 +163,27 @@ name-matching vectors for the hosts' lowering only; the C runner reads the top d
 derived values), the expected gradient and root λ by the complex step through closed forms, or
 `backward.rc` for a backward that must fail. The C runner also checks cotangentᵀ S of the
 forward-sensitivity run, a second backward, the recompute mode and the flat entry points.
+
+`tests/conformance/scenario_lowering/` fixes how a host lowers mxl-schemas scenarios onto the
+wire; the hosts (MxlPy, mxlweb-core) run it, C doesn't (it consumes such wires through the
+vectors above). Generated from MxlPy's `Lowering`, its expected value is the wire itself, no
+closed form. Input: `definitions` (every structure the scenarios reach: `edits` from the base
+model, `[]` for the base, and the resulting `definition`, whose variable / parameter order is
+the index space of every iarg), `scenarios` (an mxl-schemas `scenarios` map), `run` (the
+scenario lowered in `forward` mode), `wrt`, `mode` (`values`: `analysis.execute`, every
+scenario in one call; `forward`: forward sensitivities of `run`, one call per node of its
+`from` chain; `adjoint`: the taped call of every scenario) and `solver`. `expected.calls[]`:
+`models` (indices into `definitions`, in call order), `n_wrt`, `theta` (the directions;
+adjoint: one block of all parameter names per root), forward `directions` (per model, the
+parameters θ feeds), `roots` (`model`, `offset`, `x`, `p`, `x_sens` / `p_sens` = the S and
+dp/dθ seeds as n_wrt rows; `from_call` names the call whose end state they are, then they are
+integration results), and `nodes` (`scenario`, `parent`, start `model`, `flags`: 1 RECORD,
+2 CHECKPOINT; `ops`: `kind`, op `flags` (1 TAPE), the `model` current at the op, the op's
+literal `iargs` / `dargs`, `tau` = dτ_start, dτ_end / dθ of a moving boundary, and readable
+`names` / `values` of a SET and the gathered names of a SWITCH, null = added). A recorded
+node's `outputs` are the output times a host keeps per EMIT / EMIT_STATE: every stage is
+recorded; it integrates on its own clock from 0 and its times are shifted by the previous
+stages' ends; a later stage's first row (on the earlier stage's end) is dropped; a child
+starts at its parent's end offset; an unrecorded `from` parent keeps none. Floats compare with
+`rtol` (1e-12), except roots with a `from_call` (at the solver's tolerance); the rest exactly.
+A host whose models are compiled in another order maps them to `definitions` by their edits.

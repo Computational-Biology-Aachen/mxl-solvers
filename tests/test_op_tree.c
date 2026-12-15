@@ -303,7 +303,7 @@ static void run_vector(const char *path) {
   static Wire w;
   build_nodes(jget(v, "nodes"), &ms, base, &w);
   OtTree T = {w.n_nodes, w.parent, w.model, w.flags, w.op_start, w.op_count, w.n_ops,
-              w.op_code, NULL, NULL, w.op_iarg, w.op_darg, w.n_iargs, w.iargs, w.n_dargs,
+              w.op_code, NULL, w.op_tau, w.op_iarg, w.op_darg, w.n_iargs, w.iargs, w.n_dargs,
               w.dargs};
   {
     /* ot_models_of agrees with the models the names were resolved in */
@@ -485,7 +485,7 @@ static void run_vector(const char *path) {
       }
       /* root S / P are root-major blocks of n_wrt x n_y (n_pars) */
       int rc2 = ot_run_tree(ms.n, h, w.n_nodes, w.parent, w.model, w.flags, w.op_start,
-                            w.op_count, w.n_ops, w.op_code, NULL, NULL, w.op_iarg, w.op_darg,
+                            w.op_count, w.n_ops, w.op_code, NULL, w.op_tau, w.op_iarg, w.op_darg,
                             w.n_iargs, w.iargs, w.n_dargs, w.dargs, fx, fp, fS, fP, offs, solver,
                             opt.rtol, opt.atol, 0, n_wrt);
       int same = rc2 == rc && (want_rc || ot_result_rows() == g.n_rows);
@@ -1127,14 +1127,11 @@ static void run_adjoint_vector(const char *path) {
   build_nodes(jget(v, "nodes"), &ms, base, &w);
   for (int o = 0; o < w.n_ops; o++)
     w.op_flags[o] = (w.op_code[o] == OT_INTEGRATE || w.op_code[o] == OT_STEADY) ? OT_FLAG_TAPE : 0;
-  int has_tau = 0;
-  for (int o = 0; o < w.n_ops; o++) has_tau |= w.op_tau[o] >= 0;
   OtTree T = {w.n_nodes, w.parent, w.model, w.flags, w.op_start, w.op_count, w.n_ops,
               w.op_code, w.op_flags, w.op_tau, w.op_iarg, w.op_darg, w.n_iargs, w.iargs,
               w.n_dargs, w.dargs};
   OtTree F = T; /* the forward-sensitivity run of the same tree */
-  F.op_flags = NULL;
-  F.op_tau = NULL;
+  F.op_flags = NULL; /* op_tau stays: the forward run applies the same shifts */
 
   const JVal *roots = jget(v, "roots");
   static double rx[16][8], rp[16][16], rS[16][64], rP[16][128];
@@ -1275,8 +1272,8 @@ static void run_adjoint_vector(const char *path) {
     const double bytes = ot_tape_bytes(tape);
     ot_tape_free(tape);
     /* cotangent^T S of the forward-sensitivity run is the same gradient (no derived
-     * cotangents and fixed boundaries: S alone carries it) */
-    if (!any_derived && !has_tau && n_wrt > 0) {
+     * cotangents: S alone carries it, moving boundaries' shifts included) */
+    if (!any_derived && n_wrt > 0) {
       static Got f;
       memset(&f, 0, sizeof f);
       f.ms = &ms, f.op_model = w.op_model, f.end_model = w.end_model, f.n_wrt = n_wrt;

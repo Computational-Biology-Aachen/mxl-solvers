@@ -13,9 +13,20 @@ single implementation behind native analysis runs and behind every C fit (`exp_w
   An Edit is a `SWITCH` op to another model of the table; `ot_models_of` gives the model in
   effect at every op and each node's end model, by which hosts size rows (the op that recorded
   them) and checkpoints (the node's end).
-- **Ops**: a code, an offset into `iargs` and one into `dargs`. Two more slots per op, the
-  `TAPE` flag and a tau offset, are used only by taped runs (Phase 2, below): `ot_run` takes
-  neither. `SWITCH` doesn't use the tau slot.
+- **Ops**: a code, an offset into `iargs` and one into `dargs`. Two more slots per op: the
+  `TAPE` flag, used only by taped runs (Phase 2, below), and a tau offset of an `INTEGRATE`
+  (any other op: -1), used by both.
+- **Moving step boundaries**: an expression duration moves a step's end and every later
+  boundary of the run (and, through the output offset, of a `from` child). The host computes
+  dτ_start/dθ and dτ_end/dθ of each `INTEGRATE` it moves (`2 n_wrt` doubles at the tau
+  offset); the op keeps its nominal `t_end` and grid. `ot_run` applies `S -= f(x_start)
+  dτ_start` before the op (its grid rows carry it) and `S += f(x_end) dτ_end` after its rows,
+  so a row exactly on the end is the left limit, the zero-length step included. `SET`,
+  `SWITCH` and `STEADY` get no slot: the jump `((∂g/∂x) f⁻ − f⁺) dτ` across a `SET` or
+  `SWITCH` is the end shift with the model before it composed with the op's own S map and the
+  next op's start shift with the model after it. Exact to solver tolerance only. The rows
+  must be constants known before the call (no dependence on the state); a host falls back
+  otherwise.
 - A child starts from its parent's final state, so a shared `from` prefix runs once; a failed
   node marks its descendants `OT_SKIPPED`.
 
@@ -112,7 +123,8 @@ non-finite prediction; data of a target that no row of the node has is `-3` at i
 experiment. This replaces `EXP_PENALTY` (kept only for the adjoint path).
 
 Host experiments (`jacobian_tree_host`, then `jacobian_init_tree`): a fit condition the executor
-can't run (in MxlPy: an edit inside a `from` chain, a moving step boundary) stays in the C
+can't run (in MxlPy: an edit inside a `from` chain, a moving step boundary that
+depends on the state) stays in the C
 session as a function the host implements. It returns the condition's residual rows and, when
 asked, their Jacobian w.r.t. natural θ (the log chain is applied in C); its rows follow the data
 rows. A nonzero return or a non-finite value is a failed experiment like a failed node (a

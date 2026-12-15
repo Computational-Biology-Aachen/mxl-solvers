@@ -123,8 +123,9 @@ non-finite prediction; data of a target that no row of the node has is `-3` at i
 experiment. This replaces `EXP_PENALTY` (kept only for the adjoint path).
 
 Host experiments (`jacobian_tree_host`, then `jacobian_init_tree`): a fit condition the executor
-can't run (in MxlPy: an edit inside a `from` chain, a moving step boundary that
-depends on the state) stays in the C
+can't run (in MxlPy: an edit inside a `from` chain, any moving step boundary: the
+fit's wire keeps every `t_end` fixed while θ moves, so op_tau rows are exact at θ0 only)
+stays in the C
 session as a function the host implements. It returns the condition's residual rows and, when
 asked, their Jacobian w.r.t. natural θ (the log chain is applied in C); its rows follow the data
 rows. A nonzero return or a non-finite value is a failed experiment like a failed node (a

@@ -139,11 +139,11 @@ static void build_op(Wire *w, const Models *ms, int *cur, const JVal *op) {
     for (int i = 0; i < g->n; i++) w->dargs[w->n_dargs++] = g->vals[i]->num;
     const JVal *tau = jget(op, "tau");
     if (tau) {
-      /* dτ_start / dθ, then dτ_end / dθ, by wrt name (missing: 0) */
+      /* dτ_start / dθ, dτ_end / dθ, dO / dθ, by wrt name (missing: 0) */
       w->op_tau[o] = w->n_dargs;
-      const char *ends[2] = {"start", "end"};
-      for (int e = 0; e < 2; e++) {
-        const JVal *d = jget(tau, ends[e]);
+      const char *rows[3] = {"start", "end", "offset"};
+      for (int e = 0; e < 3; e++) {
+        const JVal *d = jget(tau, rows[e]);
         for (int q = 0; q < g_wrt->n; q++)
           w->dargs[w->n_dargs++] = jnum(jget(d, g_wrt->vals[q]->str), 0.0);
       }
@@ -1459,6 +1459,7 @@ static void run_adjoint_vector(const char *path) {
                             M->n_link, M->link, M->n_fns, fns, grads, M->n_derived,
                             (intptr_t)M->derived, (intptr_t)M->derived_grad);
         ot_model_set_vjp(h[m], (intptr_t)M->vjp);
+        ot_model_set_derived_dt(h[m], (intptr_t)M->derived_dt);
       }
       static double fx[64], fp[64], fP[512];
       int tid = -1;
@@ -1567,6 +1568,87 @@ static void test_taped_checks(void) {
   }
 }
 
+/* op_tau's block is 3 n_wrt finite doubles inside dargs. */
+static void test_tau_block(void) {
+  OtModel M;
+  const int dir[1] = {0};
+  conformance_model("decay", 1, dir, &M);
+  const int parent[1] = {-1}, model[1] = {0}, flags[1] = {OT_NODE_RECORD}, start[1] = {0},
+            count[1] = {3}, code[3] = {OT_RESTART, OT_INTEGRATE, OT_EMIT};
+  const int tau[3] = {-1, 2, -1}, iarg[3] = {0, 0, 1}, darg[3] = {0, 0, 5}, iargs[1] = {1};
+  double dargs[6] = {1.0, 1.0, 0.1, 0.2, 0.3, NAN};
+  double x[1] = {1.0}, p[3] = {0.5, 2.0, 0.0}, S[1] = {0.0}, P[3] = {1.0, 0.0, 0.0};
+  OtState st = {x, p, S, P, 0.0, 0.0};
+  OtStart s0 = {1, &st};
+  OtOptions opt = {SOLVER_RADAU5, 1e-8, 1e-10, 0, 1, 0.0};
+  const char *what[4] = {"3 n_wrt doubles", "a non-finite dO", "2 n_wrt doubles", "n_wrt = 0"};
+  for (int c = 0; c < 4; c++) {
+    dargs[4] = c == 1 ? INFINITY : 0.3;
+    opt.n_wrt = c == 3 ? 0 : 1;
+    /* case 2: the block ends with dargs, one double short */
+    const int at[3] = {-1, c == 2 ? 4 : 2, -1};
+    OtTree T = {1, parent, model, flags, start, count, 3, code, NULL, c == 2 ? at : tau,
+                iarg, darg, 1, iargs, 6, dargs};
+    const int rc = ot_run(&M, 1, &T, &s0, &opt, NULL), want = c == 1 || c == 2 ? OT_BAD_TREE : 0;
+    if (rc != want) failures++;
+    printf("%s tau block (%s): %d\n", rc == want ? "ok  " : "FAIL", what[c], rc);
+  }
+}
+
+/* h = x sqrt(t): ∂h/∂t is infinite at a run's start. */
+static void root_der(int n, double t, double *y, double *o, double *p) {
+  (void)n, (void)p;
+  o[0] = y[0] * sqrt(t);
+}
+static void root_der_g(int n, double t, double *y, double *g, double *p) {
+  (void)n, (void)y, (void)p;
+  g[0] = sqrt(t);
+  g[1] = g[2] = g[3] = 0.0;
+}
+static void root_der_dt(int n, double t, double *y, double *o, double *p) {
+  (void)n, (void)p;
+  o[0] = 0.5 * y[0] / sqrt(t);
+}
+
+/* x' = -k x from 1, θ = (k, q): only q moves the offset (dO = 1). A weighted row at t = 0
+ * is infinite for q only; with dO = 0 for neither. */
+static void test_singular_derived_dt(void) {
+  OtModel M;
+  const int dir[2] = {0, 2};
+  conformance_model("decay", 2, dir, &M);
+  M.n_derived = 1;
+  M.derived = root_der;
+  M.derived_grad = root_der_g;
+  M.derived_dt = root_der_dt;
+  const int parent[1] = {-1}, model[1] = {0}, flags[1] = {OT_NODE_RECORD}, start[1] = {0},
+            count[1] = {3}, code[3] = {OT_RESTART, OT_INTEGRATE, OT_EMIT};
+  const int op_flags[3] = {0, OT_FLAG_TAPE, 0}, tau[3] = {-1, 3, -1}, iarg[3] = {0, 0, 1},
+            darg[3] = {0, 0, 9}, iargs[1] = {2};
+  double dargs[10] = {1.0, 0.0, 1.0, 0, 0, 0, 0, 0, 1.0, NAN};
+  double x[1] = {1.0}, p[3] = {0.8, 2.0, 0.0}, P[6] = {1.0, 0, 0, 0, 0, 1.0};
+  OtState st = {x, p, NULL, P, 0.0, 0.0};
+  OtStart s0 = {1, &st};
+  OtOptions opt = {SOLVER_RADAU5, 1e-10, 1e-12, 0, 2, 0.0};
+  const double ex = exp(-0.8);
+  for (int c = 0; c < 2; c++) {
+    /* rows (x, h) at 0 and 1: cotangent of h at 1 only with dO = 1, at 0 and 1 with dO = 0 */
+    dargs[8] = c == 0 ? 1.0 : 0.0;
+    const double cot[4] = {0.0, c == 0 ? 0.0 : 1.0, 0.0, 1.0};
+    OtTree T = {1, parent, model, flags, start, count, 3, code, op_flags, tau, iarg, darg,
+                1, iargs, 10, dargs};
+    OtTape *tape = NULL;
+    double g[2] = {0.0, 0.0}, lam[1];
+    int rc = ot_run_taped(&M, 1, &T, &s0, &opt, NULL, &tape);
+    if (rc == 0) rc = ot_backward(tape, cot, g, lam);
+    ot_tape_free(tape);
+    /* h(1) = e^-k: dh/dk = -e^-k, -(f sqrt(t) + x / (2 sqrt(t))) dO = (k - 1/2) e^-k dO */
+    const int ok = rc == 0 && fabs(g[0] + ex) < 1e-7 && fabs(g[1] - 0.3 * ex * dargs[8]) < 1e-7;
+    if (!ok) failures++;
+    printf("%s infinite dh/dt at a run's start (dO = %g): rc %d, %g, %g\n", ok ? "ok  " : "FAIL",
+           dargs[8], rc, g[0], g[1]);
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Flat tapes: several live, addressed by id, under a global budget     */
 /* ------------------------------------------------------------------ */
@@ -1585,6 +1667,40 @@ static int flat_decay_handle(void) {
                              (intptr_t)M->derived, (intptr_t)M->derived_grad);
   ot_model_set_vjp(h, (intptr_t)M->vjp);
   return h;
+}
+
+/* op_tau's dO with a state target, refused with a derived one (its ∂h/∂t is missing). */
+static void test_tree_fit_offset(void) {
+  const int dir0[1] = {0};
+  conformance_model("decay", 1, dir0, &g_flat_decay);
+  int h = flat_decay_handle();
+  int code[3] = {OT_RESTART, OT_INTEGRATE, OT_EMIT}, tau[3] = {-1, 2, -1};
+  int iargs[1] = {1}, iarg[3] = {0, 0, 1}, darg[3] = {0, 0, 5};
+  double dargs[6] = {1.0, 1.0, 0.0, 0.0, 0.5, NAN};
+  int start[1] = {0}, count[1] = {3}, parent[1] = {-1}, model[1] = {0};
+  double rx[1] = {2.0}, rp[3] = {0.7, 2.0, 0.0}, th0[1] = {0.7}, sc[1] = {1.0}, data[1] = {1.0};
+  int ti[1] = {0}, lg[1] = {0}, tidx[1] = {0}, off[1] = {0}, n[1] = {1};
+  for (int c = 0; c < 3; c++) {
+    int kind[1] = {c == 0 ? TARGET_STATE : TARGET_DERIVED};
+    if (c == 2) dargs[4] = 0.0;
+    const int rc = jacobian_init_tree(1, &h, 1, parent, model, start, count, 3, code, NULL, tau,
+                                      iarg, darg, 1, iargs, 6, dargs, rx, rp, 1, th0, ti, lg, 1,
+                                      kind, tidx, sc, off, n, 1, data, SOLVER_RADAU5, 1e-10, 1e-12,
+                                      -1.0, 0);
+    tree_fit_check(c == 0   ? "tree fit offset: a state target"
+                   : c == 1 ? "tree fit offset: refused with a derived target"
+                            : "tree fit offset: a derived target without dO",
+                   rc == (c == 1 ? -3 : 0));
+    if (rc == 0 && c == 0) {
+      /* x(T - O): dx/dk = -t x, minus f dO = +k x dO */
+      const double x = 2.0 * exp(-0.7);
+      double J[1];
+      jacobian_get_jacobian(J);
+      tree_fit_check("tree fit offset: Jacobian", fabs(J[0] - (-x + 0.7 * x * 0.5)) < 1e-7);
+    }
+    if (rc == 0) jacobian_free();
+  }
+  ot_model_remove(h);
 }
 
 /* decay x' = -k x from x = 1 on handle h: rows (x, kx) at 0.25, 0.5, 1, 2, 3; d/dk. */
@@ -1719,6 +1835,9 @@ int main(void) {
   test_tree_fit_host_reentrant();
   test_shared_op_range();
   test_taped_checks();
+  test_tau_block();
+  test_singular_derived_dt();
+  test_tree_fit_offset();
   test_flat_tapes();
   if (n == 0) {
     printf("FAIL no vectors\n");

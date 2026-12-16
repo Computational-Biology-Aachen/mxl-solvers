@@ -16,17 +16,38 @@ single implementation behind native analysis runs and behind every C fit (`exp_w
 - **Ops**: a code, an offset into `iargs` and one into `dargs`. Two more slots per op: the
   `TAPE` flag, used only by taped runs (Phase 2, below), and a tau offset of an `INTEGRATE`
   (any other op: -1), used by both.
-- **Moving step boundaries**: an expression duration moves a step's end and every later
-  boundary of the run (and, through the output offset, of a `from` child). The host computes
-  dτ_start/dθ and dτ_end/dθ of each `INTEGRATE` it moves (`2 n_wrt` doubles at the tau
-  offset); the op keeps its nominal `t_end` and grid. `ot_run` applies `S -= f(x_start)
-  dτ_start` before the op (its grid rows carry it) and `S += f(x_end) dτ_end` after its rows,
-  so a row exactly on the end is the left limit, the zero-length step included. `SET`,
-  `SWITCH` and `STEADY` get no slot: the jump `((∂g/∂x) f⁻ − f⁺) dτ` across a `SET` or
-  `SWITCH` is the end shift with the model before it composed with the op's own S map and the
-  next op's start shift with the model after it. Exact to solver tolerance only. The rows
-  must be constants known before the call (no dependence on the state); a host falls back
-  otherwise.
+- **Moving step boundaries and output offsets**: an expression duration moves a step's end,
+  every later boundary of the run and, through the output offset O, every later run of the node
+  and of its `from` children. The host gives an `INTEGRATE` a block of `3 n_wrt` doubles at the
+  tau offset: dτ_start/dθ and dτ_end/dθ, the step's boundaries on the *run's clock*, and dO/dθ,
+  the run's start on the *output clock* (the node's inherited offset plus the end rows of its
+  earlier emitted runs; 0 in a `pre` run, which is off the output clock). It writes the block if
+  a boundary moves **or** dO isn't 0: an op with fixed boundaries after a moving prefix has zero
+  dτ rows and a nonzero dO. The op keeps its nominal `t_end` and grid.
+  - dτ: `ot_run` applies `S -= f(x_start) dτ_start` before the op (its grid rows carry it) and
+    `S += f(x_end) dτ_end` after its rows, so a row exactly on the end is the left limit, the
+    zero-length step included. `SET`, `SWITCH` and `STEADY` get no slot: the jump
+    `((∂g/∂x) f⁻ − f⁺) dτ` across a `SET` or `SWITCH` is the end shift with the model before it
+    composed with the op's own S map and the next op's start shift with the model after it.
+  - dO: every run restarts the model's `time` at 0, so a run is the same function of its own
+    clock wherever it starts on the output clock: the carried S, checkpoints and a child's S
+    have no dO term. Only a recorded row, at a fixed output time `T = O + t`, does:
+    `S_row = S − f(x_row, t_row) dO`. Shifting S by `f dO` before the run instead is right for
+    an autonomous f only (it lacks the forcing `−(∂f/∂t) dO`). `STEADY` and `EMIT_STATE` rows get
+    none: a steady state doesn't depend on the clock, an `EMIT_STATE` row is the state at the
+    run's end.
+  - A derived value `h(x, t, p)` of such a row also gets `−(∂h/∂t) dO`. The host does it for
+    forward sensitivities (`ot_run`'s rows have none of derived values; the tree fit refuses
+    dO with derived targets), `ot_backward` with `derived_dt`.
+  - A function of time with jumps is differentiated almost everywhere: f's jumps in the run are
+    integrated over on the run's clock, a row exactly on one takes the side f (and ∂h/∂t)
+    evaluates to; there is no event detection. As `time` restarts, f of a time-reading model
+    jumps at every run boundary: a row exactly there has one-sided derivatives.
+  - Known limitation: a derived value that reads `time`, in the row of a `STEADY` after a moving
+    step end in the same run, has no ∂h/∂t term (its run time moves by dτ_end).
+
+  Exact to solver tolerance only. The rows must be constants known before the call (no
+  dependence on the state); a host falls back otherwise.
 - A child starts from its parent's final state, so a shared `from` prefix runs once; a failed
   node marks its descendants `OT_SKIPPED`.
 
@@ -88,10 +109,13 @@ VJPs (`adjoint_sensitivities/_tree.py`) are the reference, op by op:
 
 - `INTEGRATE`: the discrete adjoint of its own fresh IVP from the carried state at the op's clock
   (`da_forward` with `t0`), the op's rows and its end as data points; λ_p gets the gradient over
-  all `n_pars` through the model's `vjp`. A tau offset (`2 n_wrt` doubles, dτ_start/dθ then
-  dτ_end/dθ, host-computed from duration expressions) adds `(λ_after · f_end) dτ_end −
-  (λ_start · f_start) dτ_start`, λ_after without the op's own rows' cotangents; exact to solver
-  tolerance only.
+  all `n_pars` through the model's `vjp`. A tau offset (the forward's block) adds
+  `(λ_after · f_end) dτ_end − (λ_start · f_start) dτ_start`, λ_after without the op's own rows'
+  cotangents, and `−dO Σ_rows c_rowᵀ f(x_row, t_row)`, c_row the row's total state cotangent (a
+  derived cotangent's ∂h/∂x part included, no λ of later ops); exact to solver tolerance only.
+  Derived cotangents c_h also add `−dO Σ_rows c_hᵀ ∂h/∂t` through the model's `derived_dt`
+  (`ot_model_set_derived_dt`), which the host must set when a derived value with cotangents
+  reads `time`, directly or through other derived values: C can't tell that it is missing.
 - `STEADY`: the transposed implicit function theorem with the forward's `[J; L]`:
   `v = [J; L]^+T μ`, λ_x = Lᵀ v_L, λ_p = −∂f/∂pᵀ v_J. Singular is `OT_SINGULAR`.
 - `SET`: through its value functions' gradients in reverse (variables, `post_fn` at the mid
@@ -214,7 +238,7 @@ parameters θ feeds), `roots` (`model`, `offset`, `x`, `p`, `x_sens` / `p_sens` 
 dp/dθ seeds as n_wrt rows; `from_call` names the call whose end state they are, then they are
 integration results), and `nodes` (`scenario`, `parent`, start `model`, `flags`: 1 RECORD,
 2 CHECKPOINT; `ops`: `kind`, op `flags` (1 TAPE), the `model` current at the op, the op's
-literal `iargs` / `dargs`, `tau` = dτ_start, dτ_end / dθ of a moving boundary, and readable
+literal `iargs` / `dargs`, `tau` = dτ_start, dτ_end, dO / dθ (`start`, `end`, `offset`) of a moving boundary or offset, and readable
 `names` / `values` of a SET and the gathered names of a SWITCH, null = added). A recorded
 node's `outputs` are the output times a host keeps per EMIT / EMIT_STATE: every stage is
 recorded; it integrates on its own clock from 0 and its times are shifted by the previous

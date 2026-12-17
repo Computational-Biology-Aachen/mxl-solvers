@@ -159,6 +159,14 @@ node may observe across a `SWITCH`. A target a stage's model lacks is skipped in
 non-finite prediction; data of a target that no row of the node has is `-3` at init. A start that fails returns -9 and names the
 experiment. This replaces `EXP_PENALTY` (kept only for the adjoint path).
 
+θ feeds a fitted parameter wherever a structure has it (`theta_idx` per model): at a root and in
+every `SWITCH` that adds it, e.g. an edit that drops a fitted k and a later one that adds it back.
+`tree_problem_init` finds those default slots from the `SWITCH`'s `src_p` and `theta_idx`, so the
+wire has no table for them; every evaluation writes θ into the problem's copy of `dargs` and the
+row is the unit row. The added default is only a default, so θ wins over it, and a `SET` of the
+name wins over θ from then on. A host writes the start value and the unit row, so the wire alone
+is exact at θ0. Where θ doesn't feed a name (`theta_idx` -1), the default is a constant.
+
 Host experiments (`jacobian_tree_host`, then `jacobian_init_tree`): a fit condition the fit's
 wire can't hold (in MxlPy: an edit inside a `from` chain; any moving step boundary, since the
 wire keeps every `t_end` fixed while θ moves, so op_tau rows are exact at θ0 only) stays in the

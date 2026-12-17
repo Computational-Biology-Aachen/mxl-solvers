@@ -200,17 +200,16 @@ Re-entrancy contract:
   a deliberate difference from PEtab v2's right limit; its Jacobian is the left one-sided
   derivative there.
 
-## Design entry (for docs/DESIGN.md)
+## Design entry (D22 in [`DESIGN.md`](../DESIGN.md))
 
-D-op-tree. One executor for scenario trees in C, shared by MxlPy (mxlpy-native) and
+One executor for scenario trees in C, shared by MxlPy (mxlpy-native) and
 mxlweb-core (wasm). Hosts lower trees to flat arrays (nodes in preorder, an op range each), lower
 structure-changing edits to `SWITCH` gathers between precompiled structures, resolve times to
 numbers and compile value functions (and their gradients) for every set; C runs them, values or forward sensitivities
 (augmented systems, the implicit function theorem with the host's conserved totals at steady
 states), and reports rows, statuses and checkpoints. Fits run op-tree experiments over model
 handles (one per structure) in the LM loop, with host experiments for what C can't run. Two
-per-op slots (an adjoint tape flag, dτ/dθ offsets) are reserved for Phases 2 and 3 so they need
-no new ABI. Rejected: per-op host callbacks (a crossing per op), host-side coalescing of ops
+per-op slots hold the adjoint tape flag and the dτ/dθ offsets. Rejected: per-op host callbacks (a crossing per op), host-side coalescing of ops
 (diverges from the Python reference), a penalty plateau for failed evaluations (every
 reference tool rejects instead), and a model builder or code generation inside C (a third copy of
 the model semantics after Python and TS, and wasm has no compiler): every structure of a tree is

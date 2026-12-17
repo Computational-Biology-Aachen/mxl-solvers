@@ -1,6 +1,6 @@
 # mxl-solvers: design of a differential-equation suite
 
-Status: **design phase, no suite code yet.** Last updated 2026-12-08 (first grill session, decisions D1–D21).
+Status: **design phase, no suite code yet.** Last updated 2026-12-17 (D1–D21 from the first grill session, D22 the op-tree executor).
 
 This is the overall plan. Each subsystem has its own document under [`design/`](design/). They hold
 only what has been decided, plus their own open questions. The **open-decision tally** at the end of
@@ -10,6 +10,7 @@ this file is the single list of what remains to be decided. Update it in every s
 - [`design/step-contract.md`](design/step-contract.md): integration loop, stepper/controller/adaptation, caches
 - [`design/implicit-backend.md`](design/implicit-backend.md): nonlinear and linear solvers, Jacobian providers, Newton operators
 - [`design/sensitivities.md`](design/sensitivities.md): forward, discrete/continuous adjoint, implicit differentiation
+- [`design/op-tree.md`](design/op-tree.md): scenario trees, their derivatives and fits (implemented, unlike the rest)
 - [`design/hybrid-events.md`](design/hybrid-events.md): events, discrete modes, jumps, LP-in-RHS
 - [`design/gpu-batching.md`](design/gpu-batching.md): batches, GPU, WebGPU, SIMD
 - [`design/diagnostics.md`](design/diagnostics.md): status codes, context records, counters, tracing
@@ -206,6 +207,7 @@ docs/            this design
 | D19 | Suite lives in mxl-solvers next to the untouched oracle | consumers keep vendoring by SHA during the transition |
 | D20 | Vertical slice first, then breadth | architecture errors (GPU, adjoints) surface before many methods depend on them |
 | D21 | References as tarballs + tracked manifest/lock, gitignored folder | reproducible scans without history or submodules |
+| D22 | One executor for scenario (op) trees in C, shared by MxlPy and mxlweb-core ([`design/op-tree.md`](design/op-tree.md)); no model builder or code generation in C | one implementation of the op semantics and their derivatives; a third copy of the model semantics after Python and TS is avoided, and wasm has no compiler |
 
 ## 11. Open-decision tally and status
 
@@ -227,6 +229,6 @@ docs/            this design
 | O14 | Spec data format (TOML/JSON schema for tableaux, goldens) and its generator language | phase 1 | now | open |
 | O15 | Downstream requirements from the D9 scan (e.g. acados-scale tiny problems, Cantera preconditioning, CasADi integrator sensitivities) | R12 | references-scan.md | open |
 
-**Current status:** requirements and top-level architecture are settled (D1–D21). References are
+**Current status:** requirements and top-level architecture are settled (D1–D22). References are
 downloaded (`references.lock`). Next session: work through `design/references-scan.md` group by
 group and resolve O1–O6 and O13 from what we find.

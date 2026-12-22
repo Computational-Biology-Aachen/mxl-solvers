@@ -767,8 +767,9 @@ static void forget_ahead(Run *R, const double *before) {
     if (R->trig[e] != before[e]) R->st->ahead[e] = 0;
 }
 
-/* run_instant with its rows. */
-static int fire(Run *R, const int *firing) {
+/* run_instant with its rows. crossed: the events fired at a located crossing, not at a start (their
+ * trigger can then be on either side, and its next crossing is a new one). */
+static int fire(Run *R, const int *firing, int crossed) {
   int rc, jumped = 0;
   R->E->trigger.fn(R->n_y, R->t, R->x, R->trig0, R->p);
   R->E->condition(R->n_y, R->t, R->x, R->cond0, R->p);
@@ -783,7 +784,8 @@ static int fire(Run *R, const int *firing) {
   }
   if ((rc = run_instant(R, firing, &jumped)) != 0) return rc;
   for (int e = 0; e < R->ne; e++)
-    if (firing[e]) R->st->ahead[e] = sgn(R->trig0[e]) == -firing[e] ? firing[e] : 0;
+    if (firing[e])
+      R->st->ahead[e] = crossed && sgn(R->trig0[e]) == -firing[e] ? firing[e] : 0;
   forget_ahead(R, R->trig0);
   if (both && jumped) {
     /* a row within the window of the event (a grid time on it) and this one share their time */
@@ -824,7 +826,7 @@ static int begin(Run *R) {
       pending_remove(st, i);
   }
   st->t0_done = 1;
-  return any ? fire(R, R->hit) : 0;
+  return any ? fire(R, R->hit, 0) : 0;
 }
 
 int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, void *ctx,
@@ -885,7 +887,7 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
     look(&R, R.t, x, R.x_w);
     from_solve = 0;
     if (R.any_hit || due_pending(&R)) {
-      if ((rc = fire(&R, R.hit)) != 0) goto done;
+      if ((rc = fire(&R, R.hit, 1)) != 0) goto done;
       set_sides(&R);
       continue;
     }
@@ -908,7 +910,7 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
     if (code == MXS_HOOK_STOP) {
       R.t = R.t_hit;
       memcpy(x, R.x_hit, (size_t)n * sizeof(double));
-      if ((rc = fire(&R, R.hit)) != 0) goto done;
+      if ((rc = fire(&R, R.hit, 1)) != 0) goto done;
       set_sides(&R);
     } else {
       R.t = stop;

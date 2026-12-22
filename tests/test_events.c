@@ -1,6 +1,7 @@
 /* Events (c/events.c, and the op tree's INTEGRATE / STEADY with them) against the vectors in
  * tests/conformance/events. The models are built from the vectors' expressions, interpreted at
- * every call: no model needs C code of its own. Build and run with `make test`. */
+ * every call: no model needs C code of its own. Their gradients are complex steps (exact). Build and run with `make test`. */
+#include <complex.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <math.h>
@@ -38,18 +39,23 @@ static struct {
   int flags[MAX_E], root_event[MAX_R], root_flags[MAX_R], assign_start[MAX_E + 1], target[MAX_A];
   const char *trigger[MAX_E], *condition[MAX_E], *delay[MAX_E], *priority[MAX_E];
   const char *root[MAX_R], *assign[MAX_A];
+  int dir_par[MAX_V], reads_start[MAX_E + 1], reads[MAX_E * 2 * MAX_V];
+  double link[MAX_V * MAX_V];
   OtEvents ev;
   OtModel model;
 } g;
 
 /* expr := and ('or' and)*;  and := cmp ('and' cmp)*;  cmp := sum (op sum)? */
+typedef double complex Num;
+#define STEP 1e-30
 typedef struct {
   const char *s;
   double t;
   const double *y, *p;
+  int seed; /* input with an imaginary step: y, then p, then the time; -1: none */
 } Expr;
 
-static double e_or(Expr *e);
+static Num e_or(Expr *e);
 
 static void skip(Expr *e) {
   while (isspace((unsigned char)*e->s)) e->s++;
@@ -62,11 +68,11 @@ static int eat(Expr *e, const char *tok) {
   e->s += n;
   return 1;
 }
-static double e_atom(Expr *e) {
+static Num e_atom(Expr *e) {
   skip(e);
   if (eat(e, "-")) return -e_atom(e);
   if (eat(e, "(")) {
-    const double v = e_or(e);
+    const Num v = e_or(e);
     eat(e, ")");
     return v;
   }
@@ -79,56 +85,56 @@ static double e_atom(Expr *e) {
   const int is_min = eat(e, "min");
   if (is_min || eat(e, "max")) {
     eat(e, "(");
-    const double a = e_or(e);
+    const Num a = e_or(e);
     eat(e, ",");
-    const double b = e_or(e);
+    const Num b = e_or(e);
     eat(e, ")");
-    return is_min ? fmin(a, b) : fmax(a, b);
+    return (creal(a) < creal(b)) == is_min ? a : b;
   }
-  if (eat(e, "time")) return e->t;
+  if (eat(e, "time")) return e->t + (e->seed == g.n_y + g.n_pars ? STEP * I : 0);
   for (int i = 0; i < g.n_y; i++)
-    if (eat(e, g.vars[i])) return e->y[i];
+    if (eat(e, g.vars[i])) return e->y[i] + (e->seed == i ? STEP * I : 0);
   for (int i = 0; i < g.n_pars; i++)
-    if (eat(e, g.pars[i])) return e->p[i];
+    if (eat(e, g.pars[i])) return e->p[i] + (e->seed == g.n_y + i ? STEP * I : 0);
   fprintf(stderr, "bad expression at '%s'\n", e->s);
   exit(2);
 }
-static double e_product(Expr *e) {
-  double v = e_atom(e);
+static Num e_product(Expr *e) {
+  Num v = e_atom(e);
   for (;;) {
     if (eat(e, "*")) v *= e_atom(e);
     else if (eat(e, "/")) v /= e_atom(e);
     else return v;
   }
 }
-static double e_sum(Expr *e) {
-  double v = e_product(e);
+static Num e_sum(Expr *e) {
+  Num v = e_product(e);
   for (;;) {
     if (eat(e, "+")) v += e_product(e);
     else if (eat(e, "-")) v -= e_product(e);
     else return v;
   }
 }
-static double e_cmp(Expr *e) {
-  const double v = e_sum(e);
-  if (eat(e, "<=")) return v <= e_sum(e);
-  if (eat(e, ">=")) return v >= e_sum(e);
-  if (eat(e, "<")) return v < e_sum(e);
-  if (eat(e, ">")) return v > e_sum(e);
+static Num e_cmp(Expr *e) {
+  const Num v = e_sum(e);
+  if (eat(e, "<=")) return creal(v) <= creal(e_sum(e));
+  if (eat(e, ">=")) return creal(v) >= creal(e_sum(e));
+  if (eat(e, "<")) return creal(v) < creal(e_sum(e));
+  if (eat(e, ">")) return creal(v) > creal(e_sum(e));
   return v;
 }
-static double e_and(Expr *e) {
-  double v = e_cmp(e);
+static Num e_and(Expr *e) {
+  Num v = e_cmp(e);
   while (eat(e, "and")) {
-    const double b = e_cmp(e);
+    const Num b = e_cmp(e);
     v = v != 0 && b != 0;
   }
   return v;
 }
-static double e_or(Expr *e) {
-  double v = e_and(e);
+static Num e_or(Expr *e) {
+  Num v = e_and(e);
   while (eat(e, "or")) {
-    const double b = e_and(e);
+    const Num b = e_and(e);
     v = v != 0 || b != 0;
   }
   return v;
@@ -137,14 +143,31 @@ static double e_or(Expr *e) {
 static void eval_all(const char *const *src, int n, double t, const double *y, double *out,
                      const double *p) {
   for (int i = 0; i < n; i++) {
-    Expr e = {src[i], t, y, p};
-    out[i] = src[i] ? e_or(&e) : 0.0;
+    Expr e = {src[i], t, y, p, -1};
+    out[i] = src[i] ? creal(e_or(&e)) : 0.0;
   }
+}
+/* The derivatives of every expression by the inputs from..to, stride apart in out. */
+static void grad_all(const char *const *src, int n, double t, const double *y, double *out,
+                     const double *p, int from, int to) {
+  for (int i = 0; i < n; i++)
+    for (int k = from; k < to; k++) {
+      Expr e = {src[i], t, y, p, k};
+      out[i * (to - from) + k - from] = src[i] ? cimag(e_or(&e)) / STEP : 0.0;
+    }
 }
 #define MODEL_FN(name, list, count)                                          \
   static void name(int n, double t, double *y, double *out, double *p) {     \
     (void)n;                                                                 \
     eval_all(list, count, t, y, out, p);                                     \
+  }                                                                          \
+  __attribute__((unused)) static void name##_g(int n, double t, double *y, double *out, double *p) { \
+    (void)n;                                                                 \
+    grad_all(list, count, t, y, out, p, 0, g.n_y + g.n_pars);                \
+  }                                                                          \
+  __attribute__((unused)) static void name##_t(int n, double t, double *y, double *out, double *p) { \
+    (void)n;                                                                 \
+    grad_all(list, count, t, y, out, p, g.n_y + g.n_pars, g.n_y + g.n_pars + 1); \
   }
 MODEL_FN(f_rhs, g.rhs, g.n_y)
 MODEL_FN(f_root, g.root, g.ev.n_roots)
@@ -154,6 +177,26 @@ MODEL_FN(f_delay, g.delay, g.ev.n_events)
 MODEL_FN(f_priority, g.priority, g.ev.n_events)
 MODEL_FN(f_assign, g.assign, g.assign_start[g.ev.n_events])
 
+/* z = [x, a direction per parameter, state directions] */
+static void f_aug(int n, double t, double *z, double *f, double *p) {
+  const int ny = g.n_y, w = ny + g.n_pars;
+  double J[MAX_V * 2 * MAX_V];
+  f_rhs(ny, t, z, f, p);
+  f_rhs_g(ny, t, z, J, p);
+  for (int d = 1; d < n / ny; d++)
+    for (int i = 0; i < ny; i++) {
+      double v = d <= g.n_pars ? J[i * w + ny + d - 1] : 0.0;
+      for (int j = 0; j < ny; j++) v += J[i * w + j] * z[d * ny + j];
+      f[d * ny + i] = v;
+    }
+}
+static void f_jac(int n, double t, double *y, double *out, double *p) {
+  double J[MAX_V * 2 * MAX_V];
+  f_rhs_g(n, t, y, J, p);
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++) out[j * n + i] = J[i * (n + g.n_pars) + j];
+}
+
 static int slot(const char *name) {
   for (int i = 0; i < g.n_y; i++)
     if (strcmp(g.vars[i], name) == 0) return i;
@@ -161,6 +204,16 @@ static int slot(const char *name) {
     if (strcmp(g.pars[i], name) == 0) return g.n_y + i;
   fprintf(stderr, "unknown name %s\n", name);
   exit(2);
+}
+
+/* Whether an expression has the name. */
+static int names(const char *expr, const char *name) {
+  const size_t n = strlen(name);
+  for (const char *c = expr; c && (c = strstr(c, name)); c++) {
+    const int before = c > expr && (isalnum((unsigned char)c[-1]) || c[-1] == '_');
+    if (!before && !isalnum((unsigned char)c[n]) && c[n] != '_') return 1;
+  }
+  return 0;
 }
 
 static void build_model(const JVal *def, double *x, double *p) {
@@ -207,13 +260,32 @@ static void build_model(const JVal *def, double *x, double *p) {
     }
   }
   g.assign_start[ev->n] = na;
+  /* an event reads what its expressions name */
+  int n_reads = 0;
+  for (int e = 0; e < ev->n; e++) {
+    g.reads_start[e] = n_reads;
+    for (int i = 0; i < g.n_y + g.n_pars; i++) {
+      const char *name = i < g.n_y ? g.vars[i] : g.pars[i - g.n_y];
+      int found = names(g.trigger[e], name) || names(g.delay[e], name);
+      for (int k = g.assign_start[e]; k < g.assign_start[e + 1]; k++) found |= names(g.assign[k], name);
+      if (found) g.reads[n_reads++] = i;
+    }
+  }
+  g.reads_start[ev->n] = n_reads;
   g.ev = (OtEvents){.n_events = ev->n, .flags = g.flags, .n_roots = nr,
-                    .root_event = g.root_event, .root_flags = g.root_flags, .root = {f_root, NULL},
-                    .trigger = {f_trigger, NULL}, .condition = f_condition,
-                    .delay = {f_delay, NULL}, .priority = f_priority,
+                    .root_event = g.root_event, .root_flags = g.root_flags, .root = {f_root, f_root_g}, .root_dt = f_root_t,
+                    .trigger = {f_trigger, f_trigger_g}, .trigger_dt = f_trigger_t, .condition = f_condition,
+                    .delay = {f_delay, f_delay_g}, .delay_dt = f_delay_t, .priority = f_priority,
                     .assign_start = g.assign_start, .target = g.target,
-                    .assign = {f_assign, NULL}};
-  g.model = (OtModel){.n_y = g.n_y, .n_pars = g.n_pars, .rhs = f_rhs, .events = &g.ev};
+                    .assign = {f_assign, f_assign_g}, .assign_dt = f_assign_t,
+                    .reads_start = g.reads_start, .reads = g.reads};
+  for (int i = 0; i < g.n_pars; i++) g.dir_par[i] = i;
+  const JVal *link = jget(def, "link");
+  for (int l = 0; link && l < link->n; l++)
+    for (int i = 0; i < g.n_y; i++) g.link[l * g.n_y + i] = link->vals[l]->vals[i]->num;
+  g.model = (OtModel){.n_y = g.n_y, .n_pars = g.n_pars, .rhs = f_rhs, .jac = f_jac,
+                      .aug_general = f_aug, .n_dir_p = g.n_pars, .dir_par = g.dir_par,
+                      .n_link = link ? link->n : 0, .link = g.link, .events = &g.ev};
 }
 
 /* ------------------------------------------------------------------ */
@@ -224,19 +296,24 @@ typedef struct {
   int n;
   int node[MAX_ROWS];
   double t[MAX_ROWS], x[MAX_ROWS][MAX_V], p[MAX_ROWS][MAX_V];
-  int status[8], has_cp[8];
+  double S[MAX_ROWS][2 * MAX_V][MAX_V], P[MAX_ROWS][2 * MAX_V][MAX_V];
+  int n_wrt, status[8], has_cp[8];
   double cp_x[8][MAX_V], cp_p[8][MAX_V];
 } Got;
 
 static int on_row(void *ctx, int node, int op, double t_out, double t_local, const double *x,
                   const double *S, const double *p, const double *P) {
-  (void)op, (void)t_local, (void)S, (void)P;
+  (void)op, (void)t_local;
   Got *G = (Got *)ctx;
   if (G->n == MAX_ROWS) return -1;
   G->node[G->n] = node;
   G->t[G->n] = t_out;
   memcpy(G->x[G->n], x, (size_t)g.n_y * sizeof(double));
   memcpy(G->p[G->n], p, (size_t)g.n_pars * sizeof(double));
+  for (int r = 0; r < G->n_wrt; r++) {
+    memcpy(G->S[G->n][r], S + r * g.n_y, (size_t)g.n_y * sizeof(double));
+    memcpy(G->P[G->n][r], P + r * g.n_pars, (size_t)g.n_pars * sizeof(double));
+  }
   G->n++;
   return 0;
 }
@@ -253,6 +330,7 @@ static int on_node(void *ctx, int node, int status, const OtState *st) {
 static int code_of(const char *s) {
   const struct { const char *name; int code; } codes[] = {
       {"cascade", OT_EVENT_CASCADE}, {"limit", OT_EVENT_LIMIT}, {"value", OT_EVENT_VALUE},
+      {"grazing", OT_EVENT_GRAZING}, {"tied", OT_EVENT_TIED},
       {"not_converged", OT_NOT_CONVERGED}, {"unsupported", OT_UNSUPPORTED}};
   for (size_t i = 0; i < sizeof codes / sizeof codes[0]; i++)
     if (strcmp(codes[i].name, s) == 0) return codes[i].code;
@@ -262,12 +340,12 @@ static int code_of(const char *s) {
 
 typedef struct {
   int parent[8], model[8], flags[8], start[8], count[8];
-  int n_ops, code[64], iarg[64], darg[64], n_i, n_d, iargs[512];
+  int n_ops, code[64], iarg[64], darg[64], tau[64], n_i, n_d, iargs[512];
   double dargs[512];
   OtTree T;
 } Wire;
 
-static void build_wire(const JVal *nodes, Wire *w) {
+static void build_wire(const JVal *nodes, const JVal *wrt, Wire *w) {
   memset(w, 0, sizeof *w);
   for (int k = 0; k < nodes->n; k++) {
     const JVal *nd = nodes->vals[k], *ops = jget(nd, "ops");
@@ -282,7 +360,7 @@ static void build_wire(const JVal *nodes, Wire *w) {
       const int o = w->n_ops++;
       int *a = w->iargs + w->n_i, na = 0, nd2 = 0;
       double *d = w->dargs + w->n_d;
-      w->iarg[o] = w->n_i, w->darg[o] = w->n_d;
+      w->iarg[o] = w->n_i, w->darg[o] = w->n_d, w->tau[o] = -1;
       if (strcmp(kind, "set") == 0) {
         const JVal *cp = jget(op, "params"), *cx = jget(op, "variables");
         w->code[o] = OT_SET;
@@ -299,10 +377,17 @@ static void build_wire(const JVal *nodes, Wire *w) {
         a[na++] = grid->n;
         d[nd2++] = jnum(jget(op, "t_end"), NAN);
         for (int q = 0; q < grid->n; q++) d[nd2++] = grid->vals[q]->num;
+        const JVal *tau = jget(op, "tau");
+        const char *parts[] = {"start", "end", "offset"};
+        if (tau && wrt) w->tau[o] = w->n_d + nd2;
+        for (int k = 0; tau && wrt && k < 3; k++)
+          for (int q = 0; q < wrt->n; q++) d[nd2++] = jnum(jget(jget(tau, parts[k]), wrt->vals[q]->str), 0);
       } else if (strcmp(kind, "steady") == 0) {
         w->code[o] = OT_STEADY;
         a[na++] = strcmp(jstr(jget(op, "criterion")), "windows") ? OT_SS_RHS : OT_SS_WINDOWS;
-        a[na++] = 0, a[na++] = OT_SS_SENS_IFT, a[na++] = (int)jnum(jget(op, "rows"), 1), a[na++] = 0;
+        a[na++] = 0;
+        a[na++] = strcmp(jstr(jget(op, "sens")), "integrate") ? OT_SS_SENS_IFT : OT_SS_SENS_INTEGRATE;
+        a[na++] = (int)jnum(jget(op, "rows"), 1), a[na++] = 0;
         d[nd2++] = jnum(jget(op, "tol"), 1e-6);
         d[nd2++] = jnum(jget(op, "t_max"), 0);
       } else if (strcmp(kind, "emit") == 0) {
@@ -320,7 +405,7 @@ static void build_wire(const JVal *nodes, Wire *w) {
   }
   w->T = (OtTree){.n_nodes = nodes->n, .parent = w->parent, .model = w->model, .flags = w->flags,
                   .op_start = w->start, .op_count = w->count, .n_ops = w->n_ops,
-                  .op_code = w->code, .op_iarg = w->iarg, .op_darg = w->darg, .n_iargs = w->n_i,
+                  .op_code = w->code, .op_iarg = w->iarg, .op_darg = w->darg, .op_tau = w->tau, .n_iargs = w->n_i,
                   .iargs = w->iargs, .n_dargs = w->n_d, .dargs = w->dargs};
 }
 
@@ -379,7 +464,8 @@ static void run_vector(const char *path) {
   double x0[MAX_V], p0[MAX_V];
   build_model(jget(v, "definition"), x0, p0);
   static Wire w;
-  build_wire(jget(v, "nodes"), &w);
+  const JVal *wrt = jget(v, "wrt");
+  build_wire(jget(v, "nodes"), wrt, &w);
   const double rtol = jnum(jget(v, "rtol"), 1e-6), atol = jnum(jget(v, "atol"), 1e-9);
   const JVal *exp = jget(v, "expected"), *solvers = jget(v, "solvers");
   const JVal *status = jget(exp, "status"), *codes = jget(exp, "codes"), *rows = jget(exp, "rows");
@@ -387,14 +473,19 @@ static void run_vector(const char *path) {
   for (int si = 0; si < solvers->n; si++) {
     const int solver = (int)solvers->vals[si]->num;
     OtOptions opt = {.solver_id = solver, .rtol = jnum(jget(v, "solver_rtol"), 1e-10),
-                     .atol = jnum(jget(v, "solver_atol"), 1e-12)};
-    double x[MAX_V], p[MAX_V];
+                     .atol = jnum(jget(v, "solver_atol"), 1e-12), .n_wrt = wrt ? wrt->n : 0};
+    double x[MAX_V], p[MAX_V], S[2 * MAX_V * MAX_V] = {0}, P[2 * MAX_V * MAX_V] = {0};
     memcpy(x, x0, sizeof x);
     memcpy(p, p0, sizeof p);
-    OtState root = {.x = x, .p = p};
+    for (int q = 0; q < opt.n_wrt; q++) {
+      const int k = slot(wrt->vals[q]->str);
+      *(k < g.n_y ? &S[q * g.n_y + k] : &P[q * g.n_pars + k - g.n_y]) = 1.0;
+    }
+    OtState root = {.x = x, .p = p, .S = S, .P = P};
     OtStart start = {1, &root};
     static Got G;
     memset(&G, 0, sizeof G);
+    G.n_wrt = opt.n_wrt;
     OtSink sink = {&G, on_row, on_node, NULL};
     const int rc = ot_run(&g.model, 1, &w.T, &start, &opt, &sink);
     if (rc != 0) {
@@ -422,6 +513,12 @@ static void run_vector(const char *path) {
         FAIL("%s [solver %d]: %s is of node %d", name, solver, where, G.node[r]);
       check_values(name, solver, where, jget(row, "x"), G.x[r], G.p[r], rtol, atol);
       check_values(name, solver, where, jget(row, "p"), G.x[r], G.p[r], rtol, atol);
+      for (int q = 0; q < G.n_wrt; q++) {
+        const char *by = wrt->vals[q]->str;
+        snprintf(where, sizeof where, "row %d (t = %g) d/d%s", r, G.t[r], by);
+        check_values(name, solver, where, jget(jget(row, "S"), by), G.S[r][q], G.P[r][q], rtol, atol);
+        check_values(name, solver, where, jget(jget(row, "P"), by), G.S[r][q], G.P[r][q], rtol, atol);
+      }
     }
     for (int c = 0; c < cps->n; c++) {
       const int k = (int)jnum(jget(cps->vals[c], "node"), 0);
@@ -432,7 +529,7 @@ static void run_vector(const char *path) {
       check_values(name, solver, "checkpoint", jget(cps->vals[c], "x"), G.cp_x[k], G.cp_p[k], rtol, atol);
       check_values(name, solver, "checkpoint", jget(cps->vals[c], "p"), G.cp_x[k], G.cp_p[k], rtol, atol);
     }
-    if (si == 0) check_flat(name, &w, x0, p0, &opt, &G);
+    if (si == 0 && !wrt) check_flat(name, &w, x0, p0, &opt, &G);
   }
   jfree(v);
 }
@@ -478,17 +575,17 @@ static void test_state_round_trip(void) {
   build_model(def, x0, p);
   for (int lsoda = 0; lsoda < 2; lsoda++) {
     double xa[2] = {x0[0], x0[1]}, xb[2] = {x0[0], x0[1]};
-    OtEventState *a = ot_event_state_new(&g.model), *b = ot_event_state_new(&g.model);
-    int rc = ot_integrate_events(&g.model, a, solve_with, &lsoda, 1e-10, 0, 3, xa, p, 0, NULL, NULL);
+    OtEventState *a = ot_event_state_new(&g.model, 0), *b = ot_event_state_new(&g.model, 0);
+    int rc = ot_integrate_events(&g.model, a, solve_with, &lsoda, 1e-10, 0, 3, xa, p, 0, NULL, NULL, NULL);
     const double cuts[] = {0.0, 0.6, 0.6, 1.0, 1.4, 3.0};
     for (int i = 0; i < 5 && rc == 0; i++) {
       rc = ot_integrate_events(&g.model, b, solve_with, &lsoda, 1e-10, cuts[i], cuts[i + 1], xb, p, 0,
-                               NULL, NULL);
+                               NULL, NULL, NULL);
       double buf[64];
       const int len = ot_event_state_get(b, NULL);
       if (ot_event_state_get(b, buf) != len || len > 64) FAIL("event state length");
       ot_event_state_free(b);
-      b = ot_event_state_new(&g.model);
+      b = ot_event_state_new(&g.model, 0);
       if (ot_event_state_set(b, buf, len - 1) != -1) FAIL("event state accepts a short buffer");
       if (ot_event_state_set(b, buf, len) != 0) FAIL("event state set");
     }
@@ -511,11 +608,11 @@ static void test_both_rows(void) {
   double x[MAX_V], p[MAX_V];
   build_model(def, x, p);
   int lsoda = 0;
-  OtEventState *st = ot_event_state_new(&g.model);
+  OtEventState *st = ot_event_state_new(&g.model, 0);
   OtEventRows rows = {0};
   rows.both = 1;
   const double grid[] = {0.25, 0.75, 1.2};
-  int rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 1.2, x, p, 3, grid, &rows);
+  int rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 1.2, x, p, 3, grid, &rows, NULL);
   /* 0.25, 0.75, (0.8: n), (1: x, k), 1.2 */
   const double t[] = {0.25, 0.75, 0.8, 1.0, 1.2}, want[] = {0.25, 0.75, 0.8, 0.0, 0.4};
   int ok = rc == 0 && rows.n == 5;
@@ -530,7 +627,7 @@ static void test_both_rows(void) {
   ot_event_state_clear(st);
   rows.both = 1;
   const double near[] = {1.0 - 5e-11, 1.2};
-  rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 1.2, x, p, 2, near, &rows);
+  rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 1.2, x, p, 2, near, &rows, NULL);
   if (rc != 0 || rows.n != 4 || rows.t[1] != near[0] || rows.t[2] != near[0] ||
       fabs(rows.x[2] - 1.0) > 1e-8 || fabs(rows.x[4]) > 1e-8)
     FAIL("a grid time just before an event (rc %d, %d rows)", rc, rows.n);
@@ -538,7 +635,7 @@ static void test_both_rows(void) {
 
   build_model(def, x, p);
   ot_event_state_clear(st);
-  rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 1.2, x, p, -1, NULL, &rows);
+  rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 1.2, x, p, -1, NULL, &rows, NULL);
   int jumps = 0;
   for (int r = 1; r < rows.n; r++) {
     if (rows.t[r] < rows.t[r - 1]) FAIL("every step: times decrease");
@@ -566,11 +663,11 @@ static void test_interrupt(void) {
     build_model(def, x, p);
     g.ev.condition = f_condition_interrupts;
     g_calls = 0;
-    OtEventState *st = ot_event_state_new(&g.model);
-    int rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 3, x, p, 0, NULL, NULL);
+    OtEventState *st = ot_event_state_new(&g.model, 0);
+    int rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 3, x, p, 0, NULL, NULL, NULL);
     if (rc != MXS_INTERRUPTED) FAIL("interrupt inside the event loop: %d", rc);
     if (step_hook) FAIL("the step hook stays set");
-    rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 3, x, p, 0, NULL, NULL);
+    rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 3, x, p, 0, NULL, NULL, NULL);
     if (rc != MXS_INTERRUPTED) FAIL("interrupted before the start: %d", rc);
     mxs_interrupt = 0;
     ot_event_state_free(st);
@@ -578,7 +675,7 @@ static void test_interrupt(void) {
   jfree(def);
 }
 
-/* What needs derivatives is refused for a model with events. */
+/* Sensitivities need the gradients. */
 static void test_unsupported(void) {
   JVal *def = parse_text(STATE_MODEL);
   double x[MAX_V], p[MAX_V];
@@ -586,10 +683,11 @@ static void test_unsupported(void) {
   static Wire w;
   JVal *nodes = parse_text(
       "[{\"parent\":-1,\"ops\":[{\"op\":\"restart\"},{\"op\":\"integrate\",\"t_end\":1,\"grid\":[]}]}]");
-  build_wire(nodes, &w);
+  build_wire(nodes, NULL, &w);
   OtOptions opt = {.rtol = 1e-8, .atol = 1e-8, .n_wrt = 1};
-  g.model.aug_general = f_rhs;
-  if (ot_check(&g.model, 1, &w.T, &opt) != OT_UNSUPPORTED) FAIL("sensitivities aren't refused");
+  if (ot_check(&g.model, 1, &w.T, &opt) != 0) FAIL("sensitivities are refused");
+  g.ev.root.grad = NULL;
+  if (ot_check(&g.model, 1, &w.T, &opt) != OT_UNSUPPORTED) FAIL("missing gradients aren't refused");
   opt.n_wrt = 0;
   if (ot_check(&g.model, 1, &w.T, &opt) != 0) FAIL("values are refused");
   g.target[0] = g.n_y + g.n_pars;

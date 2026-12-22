@@ -47,3 +47,11 @@ an `OtEvents`. The rules are in `events.h`; the choices behind them:
 
 ## Open
 - Discontinuity tracking for DDEs (shares location machinery, O5).
+- **Forward sensitivities** use the solvers' augmented system between events and the jump conditions
+  at them (`events.h` has the formulas). S is moved along the flow to the event's own time before an
+  execution and back after it, so events of one instant with different derivatives of their times
+  just run one after the other. Events that depend on each other then have no derivative
+  (`OT_EVENT_TIED`), nor has a trigger that only touches zero (`OT_EVENT_GRAZING`).
+- **Steady states with sensitivities** integrate S up to the converged state, since events on the way
+  change conserved totals and parameters. No event fires from there on, so the implicit function
+  theorem holds with that S as the incoming one.

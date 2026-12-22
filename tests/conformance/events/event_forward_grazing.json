@@ -1,0 +1,91 @@
+{
+ "name": "event_forward_grazing",
+ "description": "x - s = (s - 1)^5 touches 0 with a slope of 0.",
+ "definition": {
+  "variables": {
+   "s": {
+    "rhs": "1",
+    "initial": 0.0
+   },
+   "x": {
+    "rhs": "1 + 5 * (s - 1) * (s - 1) * (s - 1) * (s - 1)",
+    "initial": -1.0
+   }
+  },
+  "parameters": {
+   "th": 0.0
+  },
+  "events": [
+   {
+    "trigger": "x - s - th",
+    "roots": [
+     {
+      "expr": "x - s - th",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - s - th) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "0"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-07,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "failed"
+  ],
+  "codes": {
+   "0": "grazing"
+  },
+  "rows": [],
+  "checkpoints": []
+ },
+ "wrt": [
+  "th",
+  "s",
+  "x"
+ ]
+}

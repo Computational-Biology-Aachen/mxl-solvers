@@ -618,7 +618,7 @@ int tree_jacobian(TreeProblem *Q, const double *theta, const int *log_flags, dou
     if (c.failed >= 0) bad[c.failed] = 1;
     clear_failed(Q, NULL, NULL, fjac, ldfjac, bad);
     free(bad);
-    if (Q->has_events) *failed = c.failed;
+    *failed = c.failed;
   }
   for (int h = 0; h < Q->n_host; h++)
     if (host_eval(Q, h, theta, NULL, log_flags, fjac, ldfjac) && *failed < 0)

@@ -1573,6 +1573,71 @@ static int steady_op(Exec *E, const OtModel *M, State *s, int node, int o, int r
   return 0;
 }
 
+/* Whether the state (and with with_S its sensitivities, as steady_op) changes slowly enough. */
+static int events_settled(Exec *E, const OtModel *M, State *s, const Layout *L, double t,
+                          double tol, int with_S) {
+  const Layout vals = {M->rhs, 0, 0, M->n_y};
+  double *p = params_of(E, s);
+  if (!rhs_small(&vals, t, s->x, p, E->z2, tol)) return 0;
+  if (!with_S) return 1;
+  State at = *s;
+  at.p = p;
+  at.P = dparams_of(E, s);
+  /* S' = J S + df/dp chain: the general layout's state directions and its parameter ones at 0 */
+  const int n = M->n_y;
+  chain_of(M, &at, E->chain);
+  pack(M, L, &at, E->z);
+  L->fn(L->n, t, E->z, E->z2, p);
+  const double *dp = E->z2 + n, *ds = E->z2 + (size_t)n * (1 + M->n_dir_p);
+  double f2 = 0.0, y2 = 0.0;
+  for (int i = 0; i < n; i++) {
+    f2 += E->z2[i] * E->z2[i];
+    y2 += s->x[i] * s->x[i];
+  }
+  for (int r = 0; r < s->n_wrt; r++) {
+    for (int i = 0; i < n; i++) {
+      double f = ds[(size_t)r * n + i];
+      for (int k = 0; k < M->n_dir_p; k++) {
+        const double c = E->chain[(size_t)r * M->n_dir_p + k];
+        if (c != 0.0) f += c * dp[(size_t)k * n + i];
+      }
+      const double v = s->S[(size_t)r * n + i];
+      f2 += f * f;
+      y2 += v * v;
+    }
+  }
+  if (!isfinite(f2)) return 0;
+  const double yn = sqrt(y2);
+  return sqrt(f2) / (yn > 1.0 ? yn : 1.0) < tol;
+}
+
+/* OT_SS_RHS of a model with events: from *t on, windows ending at 1, 10, 100, ... after it. */
+static int settle_events(Exec *E, const OtModel *M, State *s, EventSolve *S, OtEventSens *with,
+                         double *t, double t_max, double tol, int with_S) {
+  const double t0 = *t;
+  int rc = 0, converged = events_settled(E, M, s, &S->L, *t, tol, with_S);
+  for (double next = 1.0; !converged && *t - t0 < t_max; next *= 10.0) {
+    if (next > t_max) next = t_max;
+    int executed = E->ev->n_executed;
+    const double len = t0 + next - *t;
+    if ((rc = ot_integrate_events(M, E->ev, event_solve, S, E->opt->rtol, *t, *t + len, s->x, s->p,
+                                  0, NULL, NULL, with)) != 0)
+      return rc;
+    *t += len;
+    converged = events_settled(E, M, s, &S->L, *t, tol, with_S);
+    if (converged && E->ev->n_executed != executed) {
+      /* the same length again has to stay free of events (t_max doesn't limit this check) */
+      executed = E->ev->n_executed;
+      if ((rc = ot_integrate_events(M, E->ev, event_solve, S, E->opt->rtol, *t, *t + len, s->x,
+                                    s->p, 0, NULL, NULL, with)) != 0)
+        return rc;
+      *t += len;
+      converged = E->ev->n_executed == executed;
+    }
+  }
+  return converged ? 0 : OT_NOT_CONVERGED;
+}
+
 /* steady_op of a model with events: the same windows through the event loop. A window in which an
  * event executed doesn't count as converged (periodic events can bring the state back at every
  * window's end); an event later than the window that converges isn't waited for. A delayed one
@@ -1590,24 +1655,25 @@ static int steady_events(Exec *E, const OtModel *M, State *s, int o, int record)
   if (record && E->sink->traj) return OT_UNSUPPORTED;
   for (int e = 0; e < M->events->n_events; e++)
     if (M->events->flags[e] & OT_EV_DELAYED) return OT_UNSUPPORTED;
-  const int w = s->n_wrt;
+  const int w = s->n_wrt, ift = w > 0 && a[2] == OT_SS_SENS_IFT;
   EventSolve S = event_solver(M, E->opt, w);
   OtEventSens sens = {.S = s->S, .P = s->P}, *with = w > 0 ? &sens : NULL;
-  const Layout L = {M->rhs, 0, 0, n};
   double t = s->clock;
-  int converged = 0;
   const int before = E->ev->n_executed;
   /* the start's events, before any criterion looks at the state */
   int rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t, s->x, s->p, 0, NULL,
                                NULL, with);
+  if (rc != 0) return rc;
   if (crit == OT_SS_WINDOWS) {
     const double win = d[1] > 0.0 ? d[1] : OT_SS_DEFAULT_WINDOW;
     double *y1 = E->z2;
-    for (int k = 0; k < OT_SS_MAX_WINDOWS && !converged && rc == 0; k++) {
+    int converged = 0;
+    for (int k = 0; k < OT_SS_MAX_WINDOWS && !converged; k++) {
       memcpy(y1, s->x, (size_t)n * sizeof(double));
       const int executed = E->ev->n_executed;
-      rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t + win, s->x, s->p, 0,
-                               NULL, NULL, with);
+      if ((rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t + win, s->x, s->p,
+                                    0, NULL, NULL, with)) != 0)
+        return rc;
       t += win;
       double s2 = 0.0;
       for (int i = 0; i < n; i++) {
@@ -1616,42 +1682,29 @@ static int steady_events(Exec *E, const OtModel *M, State *s, int o, int record)
       }
       converged = sqrt(s2) < tol && E->ev->n_executed == executed;
     }
-  } else {
-    const double t_max = d[1], t0 = t;
-    converged = rc == 0 && rhs_small(&L, t, s->x, params_of(E, s), E->z2, tol);
-    for (double next = 1.0; rc == 0 && !converged && t - t0 < t_max; next *= 10.0) {
-      if (next > t_max) next = t_max;
-      int executed = E->ev->n_executed;
-      const double len = t0 + next - t;
-      rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t + len, s->x, s->p, 0,
-                               NULL, NULL, with);
-      t += len;
-      converged = rc == 0 && rhs_small(&L, t, s->x, params_of(E, s), E->z2, tol);
-      if (converged && E->ev->n_executed != executed) {
-        /* the same length again has to stay free of events (t_max doesn't limit this check) */
-        executed = E->ev->n_executed;
-        rc = ot_integrate_events(M, E->ev, event_solve, &S, E->opt->rtol, t, t + len, s->x, s->p, 0,
-                                 NULL, NULL, with);
-        t += len;
-        converged = rc == 0 && E->ev->n_executed == executed;
-      }
-    }
+    if (!converged) return OT_NOT_CONVERGED;
+  } else if ((rc = settle_events(E, M, s, &S, with, &t, d[1], tol, w > 0 && !ift)) != 0) {
+    return rc;
   }
-  if (rc != 0 || !converged) return rc != 0 ? rc : OT_NOT_CONVERGED;
   /* taped: only the steady state itself is differentiated, not the way to it */
   if (E->tape && E->ev->n_executed != before) return OT_EVENT_STEADY;
-  State at = *s;
-  at.p = params_of(E, s);
-  at.P = dparams_of(E, s);
-  if (w > 0 && a[2] == OT_SS_SENS_IFT) {
+  if (ift) {
+    State at = *s;
+    at.p = params_of(E, s);
+    at.P = dparams_of(E, s);
     if (!chain_covered(M, &at, E->is_dir)) return OT_CHAIN;
     chain_of(M, &at, E->chain);
-    /* An event can leave a continuum of steady states (it switched the reaction off): only
-     * the way there says which one, and the integrated S has it. */
     rc = steady_sensitivities(M, &at, E->chain, &S.L);
-    if (rc != 0 && rc != OT_SINGULAR) return rc;
+    /* An event can leave a continuum of steady states (it switched the reaction off): only the
+     * way there says which one, and the integrated S has it once it has settled too. */
+    if (rc == OT_SINGULAR && E->ev->n_executed > 0)
+      rc = crit == OT_SS_RHS ? settle_events(E, M, s, &S, with, &t, d[1], tol, 1) : 0;
+    if (rc != 0) return rc;
   }
   if (record && n_rows > 0) {
+    State at = *s;
+    at.p = params_of(E, s);
+    at.P = dparams_of(E, s);
     const int snap = rows_snapshot(&E->rows, &at, o);
     if (snap < 0 || rows_reserve(&E->rows, n_rows) != 0) return OT_NO_MEMORY;
     for (int k = 0; k < n_rows; k++)

@@ -421,6 +421,9 @@ typedef struct {
   double *tau;      /* at an instant S moves with this dtau, 0 elsewhere */
   double *ev_dtau;  /* n_events: the dtau of the events that fired */
   int *ran;         /* n_events: executed at this instant, with ran_tau */
+  int *queued;      /* n_events: read the state at this instant for a delayed execution, with
+                       queued_tau; 2: at times that move differently */
+  double *queued_tau;
   double *ran_tau;
   double *f, *grads, *dts;
   const double *dtau0; /* the start's */
@@ -936,6 +939,11 @@ static int check_tied(Run *R, int e, int reads, int writes, int *stale) {
       return OT_EVENT_TIED;
     other = 1;
   }
+  /* what a delayed event read here would be another value if this one's time came first */
+  for (int k = 0; writes && k < R->ne; k++)
+    if (R->queued[k] && touches(R->E, e, k, 0) &&
+        (R->queued[k] == 2 || !same_tau(R, R->queued_tau + (size_t)k * nw, R->tau)))
+      return OT_EVENT_TIED;
   if (stale) {
     if (other && wrote) return OT_EVENT_TIED;
     *stale = other;
@@ -943,6 +951,10 @@ static int check_tied(Run *R, int e, int reads, int writes, int *stale) {
   if (writes) {
     R->ran[e] = 1;
     memcpy(R->ran_tau + (size_t)e * nw, R->tau, (size_t)nw * sizeof(double));
+  } else {
+    double *tau = R->queued_tau + (size_t)e * nw;
+    R->queued[e] = R->queued[e] && (R->queued[e] == 2 || !same_tau(R, tau, R->tau)) ? 2 : 1;
+    memcpy(tau, R->tau, (size_t)nw * sizeof(double));
   }
   return 0;
 }
@@ -1267,6 +1279,7 @@ static int fire(Run *R, const int *firing, int crossed) {
   int rc, jumped = 0;
   if (R->nw > 0) {
     memset(R->ran, 0, (size_t)R->ne * sizeof(int));
+    memset(R->queued, 0, (size_t)R->ne * sizeof(int));
     if (crossed && (rc = crossing_dtau(R, firing)) != 0) return rc;
     for (int e = 0; e < R->ne && !crossed; e++)
       memcpy(R->ev_dtau + (size_t)e * R->nw, R->dtau0, (size_t)R->nw * sizeof(double));
@@ -1368,10 +1381,10 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
   /* values, then what only sensitivities use */
   const size_t len = (size_t)np + 4 * (size_t)R.n_z + 3 * (size_t)nr + 5 * (size_t)ne;
   const size_t len_s = nw == 0 ? 0
-                               : (size_t)R.n_z + (size_t)nw * (np + nd + 2 + 2 * (size_t)ne) + n +
+                               : (size_t)R.n_z + (size_t)nw * (np + nd + 2 + 3 * (size_t)ne) + n +
                                      (size_t)n_out * (1 + (size_t)R.n_g);
   double *d = (double *)calloc(len + len_s + 1, sizeof(double));
-  int *iw = (int *)calloc(nz(nr + 3 * ne + (R.log ? np : 0)), sizeof(int));
+  int *iw = (int *)calloc(nz(nr + 4 * ne + (R.log ? np : 0)), sizeof(int));
   int rc = 0;
   if (!d || !iw) {
     rc = OT_NO_MEMORY;
@@ -1397,13 +1410,15 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
   R.z = x;
   if (nw > 0) {
     R.ran = R.hit + ne;
+    R.queued = R.ran + ne;
     R.z = d + len;
     R.P = R.z + R.n_z;
     R.chain = R.P + (size_t)nw * np;
     R.tau = R.chain + (size_t)nw * nd;
     R.ev_dtau = R.tau + 2 * (size_t)nw; /* after it nw zeros, the start's dtau by default */
     R.ran_tau = R.ev_dtau + (size_t)ne * nw;
-    R.f = R.ran_tau + (size_t)ne * nw;
+    R.queued_tau = R.ran_tau + (size_t)ne * nw;
+    R.f = R.queued_tau + (size_t)ne * nw;
     R.dts = R.f + n;
     R.grads = R.dts + n_out;
     R.S = sens->S;
@@ -1411,7 +1426,7 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
     if (R.log) {
       R.tau[1] = sens->start;
       R.dtau0 = R.tau + 1;
-      R.moves = R.ran + ne;
+      R.moves = R.queued + ne;
       for (int q = 0; q < np; q++) R.moves[q] = st->p_set[q] ? st->p_dp[q] != 0.0 : sens->moves[q];
     } else {
       ot_event_state_dparams(st, sens->P, R.P);
@@ -1467,7 +1482,8 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
     if (end != x) memcpy(x, end, (size_t)n * sizeof(double));
     if (nw > 0 && !R.log) unpack(&R, end, R.S);
     if (R.log && code < 0) {
-      rc = code;
+      /* a hook that failed before the tape's first point leaves it without an end */
+      rc = R.rc != 0 && code == OT_BAD_TREE ? R.rc : code;
       goto done;
     }
     if (R.rc != 0) {

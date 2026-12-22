@@ -175,7 +175,7 @@ typedef void (*OtVjpFn)(int n, double t, double *x, double *lam, double *p, doub
  * The events of a model. Every function is a DerivedFn, fn(n_y, t, x, out, p); a grad writes
  * per output [d/dx (n_y), d/dp (n_pars)], a _dt the partial derivative by time. The gradients
  * may be NULL for runs of values; derivatives need those of root, delay and assign (and
- * the _dt of one that reads time) and aug_general with a direction for every assigned parameter.
+ * the _dt of one that reads time), forward sensitivities also aug_general with a direction for every assigned parameter.
  *
  * trigger decides *whether* an event fires: its sign changes in the event's direction (0 is no
  * sign, so a boolean trigger is lowered to -1 / 1). The roots only say *where* to look: a

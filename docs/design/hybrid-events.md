@@ -53,7 +53,7 @@ an `OtEvents`. The rules are in `events.h`; the choices behind them:
   change conserved totals and parameters. No event fires from there on, so the implicit function
   theorem holds with that S as the incoming one. An event
   can also leave a continuum of steady states (it switched the reaction off): there the integrated S
-  itself is the answer.
+  itself is the answer, once it has settled as well.
 - **Fits of models with events** run the sensitivities with every evaluation (`fit_tree.c`), so a
   trial point without a derivative is a rejected step instead of an accepted point with a zero
   Jacobian, which would look converged.

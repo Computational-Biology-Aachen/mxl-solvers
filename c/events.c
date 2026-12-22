@@ -776,7 +776,8 @@ static int fire(Run *R, const int *firing) {
   for (int e = 0; e < R->ne; e++) R->cond0[e] = R->cond0[e] != 0.0 || R->cond[e] != 0.0;
   const int both = R->rows && (R->rows->both || R->n_grid < 0);
   if (both) {
-    if ((rc = R->n_grid < 0 ? 0 : rows_until(R, R->t, R->x, NULL)) != 0) return rc;
+    const double end = R->t + window(R, R->t);
+    if ((rc = R->n_grid < 0 ? 0 : rows_until(R, end, R->x, NULL)) != 0) return rc;
   } else {
     rows_retract(R, R->t);
   }
@@ -785,7 +786,7 @@ static int fire(Run *R, const int *firing) {
     if (firing[e]) R->st->ahead[e] = sgn(R->trig0[e]) == -firing[e] ? firing[e] : 0;
   forget_ahead(R, R->trig0);
   if (both && jumped) {
-    /* a row a hair before the event (a grid time on it) and this one share their time */
+    /* a row within the window of the event (a grid time on it) and this one share their time */
     const OtEventRows *r = R->rows;
     const double last = r->n > R->row0 ? r->t[r->n - 1] : -INFINITY;
     if ((rc = row_push(R, last >= R->t - window(R, R->t) ? last : R->t, R->x, -1)) != 0) return rc;

@@ -44,9 +44,6 @@ an `OtEvents`. The rules are in `events.h`; the choices behind them:
 - **Limitations:** two sign changes within one step are missed, and so is a bounce whose period
   shrinks below the window. A window of a steady state without events is accepted even if
   one would come later.
-
-## Open
-- Discontinuity tracking for DDEs (shares location machinery, O5).
 - **Forward sensitivities** use the solvers' augmented system between events and the jump conditions
   at them (`events.h` has the formulas). S is moved along the flow to the event's own time before an
   execution and back after it, so events of one instant with different derivatives of their times
@@ -54,4 +51,12 @@ an `OtEvents`. The rules are in `events.h`; the choices behind them:
   (`OT_EVENT_TIED`), nor has a trigger that only touches zero (`OT_EVENT_GRAZING`).
 - **Steady states with sensitivities** integrate S up to the converged state, since events on the way
   change conserved totals and parameters. No event fires from there on, so the implicit function
-  theorem holds with that S as the incoming one.
+  theorem holds with that S as the incoming one. An event
+  can also leave a continuum of steady states (it switched the reaction off): there the integrated S
+  itself is the answer.
+- **Fits of models with events** run the sensitivities with every evaluation (`fit_tree.c`), so a
+  trial point without a derivative is a rejected step instead of an accepted point with a zero
+  Jacobian, which would look converged.
+
+## Open
+- Discontinuity tracking for DDEs (shares location machinery, O5).

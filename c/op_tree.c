@@ -1474,7 +1474,10 @@ static int steady_events(Exec *E, const OtModel *M, State *s, int o, int record)
   if (w > 0 && a[2] == OT_SS_SENS_IFT) {
     if (!chain_covered(M, &at, E->is_dir)) return OT_CHAIN;
     chain_of(M, &at, E->chain);
-    if ((rc = steady_sensitivities(M, &at, E->chain, &S.L)) != 0) return rc;
+    /* An event can leave a continuum of steady states (it switched the reaction off): only
+     * the way there says which one, and the integrated S has it. */
+    rc = steady_sensitivities(M, &at, E->chain, &S.L);
+    if (rc != 0 && rc != OT_SINGULAR) return rc;
   }
   if (record && n_rows > 0) {
     const int snap = rows_snapshot(&E->rows, &at, o);

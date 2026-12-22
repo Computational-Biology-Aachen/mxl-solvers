@@ -525,6 +525,17 @@ static void test_both_rows(void) {
   if (!ok) FAIL("both rows (rc %d, %d rows)", rc, rows.n);
   ot_event_rows_free(&rows);
 
+  /* a grid time a hair before the event (rounding): the state after it has that time too */
+  build_model(def, x, p);
+  ot_event_state_clear(st);
+  rows.both = 1;
+  const double near[] = {1.0 - 5e-11, 1.2};
+  rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 1.2, x, p, 2, near, &rows);
+  if (rc != 0 || rows.n != 4 || rows.t[1] != near[0] || rows.t[2] != near[0] ||
+      fabs(rows.x[2] - 1.0) > 1e-8 || fabs(rows.x[4]) > 1e-8)
+    FAIL("a grid time just before an event (rc %d, %d rows)", rc, rows.n);
+  ot_event_rows_free(&rows);
+
   build_model(def, x, p);
   ot_event_state_clear(st);
   rc = ot_integrate_events(&g.model, st, solve_with, &lsoda, 1e-10, 0, 1.2, x, p, -1, NULL, &rows);

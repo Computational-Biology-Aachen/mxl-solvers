@@ -96,6 +96,17 @@ single implementation behind native analysis runs and behind every C fit (`exp_w
   (`lstsq([J; L], [-∂f/∂p · P; L · S_pre])`, Householder QR with pivoting, rank deficiency is
   `OT_SINGULAR`), or by integrating them along (`OT_SS_SENS_INTEGRATE`, what fits use).
 
+- **Events.** `ot_model_set_events` attaches compiled event functions to a handle (ABI 17); the
+  tree's wire format doesn't change. `INTEGRATE` and `STEADY` of such a model run through the event
+  loop (`events.h`, [hybrid-events.md](hybrid-events.md)). A row on an event is the state after it,
+  while a step's end still belongs to the earlier step, so an event there fires in that step. Event
+  state (pending executions, `once`, assigned parameters) lives from `RESTART` or the node's start
+  to `EMIT` / `DISCARD`: a run always starts fresh and only its variables carry over. Within a run,
+  a `SET` that turns a condition true fires the event at the next op's start, and a `SET` of a
+  parameter wins over an event's value. Each row carries the parameters in force when it was
+  recorded. Values only: `n_wrt > 0`, taped runs and `sink->traj` are `OT_UNSUPPORTED`, and so are
+  delayed events in a `STEADY`.
+
 ## Adjoints (Phase 2)
 
 `ot_run_taped` runs a tree values only and keeps a tape; `ot_backward` then takes one cotangent
@@ -229,6 +240,10 @@ name-matching vectors for the hosts' lowering only; the C runner reads the top d
 derived values), the expected gradient and root λ by the complex step through closed forms, or
 `backward.rc` for a backward that must fail. The C runner also checks cotangentᵀ S of the
 forward-sensitivity run, a second backward, the recompute mode and the flat entry points.
+
+`tests/conformance/events/` holds the trees of models with events. `tests/test_events.c` builds each
+model from the vector's expressions, so a vector can have any model; its `definition.events` is the
+lowered form (roots, trigger, condition) and `expected.codes` names a node's failure.
 
 `tests/conformance/scenario_lowering/` fixes how a host lowers mxl-schemas scenarios onto the
 wire; the hosts (MxlPy, mxlweb-core) run it, C doesn't (it consumes such wires through the

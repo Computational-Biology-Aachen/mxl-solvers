@@ -7,11 +7,11 @@ SUNDIALS_INC = -Ic/sundials/include -Ic/sundials/src/sundials
 # Fit drivers: Levenberg-Marquardt (cminpack lmdif / lmder with forward sensitivities) and Adam over
 # the adjoint, all over the experiment layout of fit_experiments.h.
 FIT = c/radau5_wrapper.c c/solver_common.c c/cvodes_wrapper.c c/fit_experiments.c c/fit_wrapper.c \
-	c/jacobian_wrapper.c c/adjoint_wrapper.c c/op_tree.c c/op_tree_host.c c/fit_tree.c c/discrete_adjoint.c $(wildcard c/minpack/*.c)
+	c/jacobian_wrapper.c c/adjoint_wrapper.c c/op_tree.c c/op_tree_host.c c/events.c c/fit_tree.c c/discrete_adjoint.c $(wildcard c/minpack/*.c)
 INC = -Ic $(SUNDIALS_INC)
 
 .PHONY: test lint asan clean
-test: build/test_solvers build/test_problems build/test_wrappers build/test_cvodes build/test_linalg build/test_minpack build/test_fit build/test_discrete_adjoint build/test_op_tree
+test: build/test_solvers build/test_problems build/test_wrappers build/test_cvodes build/test_linalg build/test_minpack build/test_fit build/test_discrete_adjoint build/test_op_tree build/test_events
 	./build/test_solvers
 	./build/test_problems
 	./build/test_wrappers
@@ -21,11 +21,12 @@ test: build/test_solvers build/test_problems build/test_wrappers build/test_cvod
 	./build/test_fit
 	./build/test_discrete_adjoint
 	./build/test_op_tree
+	./build/test_events
 
 # The f2c output and SUNDIALS are left as upstream wrote them, so only our own C is held
 # to -Wall.
 lint:
-	$(CC) $(CFLAGS) -Wall -Wextra -Werror $(INC) -Ic/minpack -Itests -fsyntax-only c/mxs_lapack.c c/radau5_wrapper.c c/solver_common.c c/cvodes_wrapper.c c/discrete_adjoint.c c/op_tree.c c/op_tree_host.c c/fit_tree.c tests/test_op_tree.c tests/conformance/models.c tests/test_solvers.c tests/test_problems.c tests/test_wrappers.c tests/test_linalg.c tests/test_minpack.c tests/test_fit.c \
+	$(CC) $(CFLAGS) -Wall -Wextra -Werror $(INC) -Ic/minpack -Itests -fsyntax-only c/mxs_lapack.c c/radau5_wrapper.c c/solver_common.c c/cvodes_wrapper.c c/discrete_adjoint.c c/op_tree.c c/op_tree_host.c c/events.c c/fit_tree.c tests/test_op_tree.c tests/test_events.c tests/conformance/models.c tests/test_solvers.c tests/test_problems.c tests/test_wrappers.c tests/test_linalg.c tests/test_minpack.c tests/test_fit.c \
 		tests/test_discrete_adjoint.c tests/test_cvodes.c
 
 build/test_solvers: tests/test_solvers.c $(SOLVERS) $(SUNDIALS) $(wildcard c/*.h) $(shell find c/sundials -name '*.h')
@@ -82,6 +83,11 @@ build/test_op_tree: tests/test_op_tree.c tests/json_min.h $(SOLVERS) $(SUNDIALS)
 	mkdir -p build
 	$(CC) $(CFLAGS) -w $(INC) -Ic/minpack -Itests -o $@ tests/test_op_tree.c $(SOLVERS) $(SUNDIALS) $(OPTREE) -lm
 
+# Events (events.c) against tests/conformance/events.
+build/test_events: tests/test_events.c tests/json_min.h $(SOLVERS) $(SUNDIALS) $(FIT) $(wildcard c/*.h)
+	mkdir -p build
+	$(CC) $(CFLAGS) -w $(INC) -Ic/minpack -Itests -o $@ tests/test_events.c $(SOLVERS) $(SUNDIALS) $(FIT) -lm
+
 # Every test again under AddressSanitizer + UndefinedBehaviorSanitizer (leaks, out-of-bounds
 # reads and writes, overflow), from separate objects so the plain build stays untouched.
 # The sanitizer compiler: clang unless given (`make asan ASAN_CC=gcc`).
@@ -99,6 +105,7 @@ asan:
 	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -o build/asan/test_discrete_adjoint tests/test_discrete_adjoint.c $(SOLVERS) \
 		$(SUNDIALS) $(DISCRETE) -lm
 	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -Ic/minpack -Itests -o build/asan/test_op_tree tests/test_op_tree.c $(SOLVERS) $(SUNDIALS) $(OPTREE) -lm
+	$(ASAN_CC) $(ASAN_FLAGS) -w $(INC) -Ic/minpack -Itests -o build/asan/test_events tests/test_events.c $(SOLVERS) $(SUNDIALS) $(FIT) -lm
 	./build/asan/test_solvers > /dev/null
 	./build/asan/test_problems > /dev/null
 	./build/asan/test_wrappers > /dev/null
@@ -108,6 +115,7 @@ asan:
 	./build/asan/test_fit > /dev/null
 	./build/asan/test_discrete_adjoint > /dev/null
 	./build/asan/test_op_tree > /dev/null
+	./build/asan/test_events > /dev/null
 
 clean:
 	rm -rf build

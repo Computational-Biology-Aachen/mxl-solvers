@@ -197,6 +197,34 @@ static void f_jac(int n, double t, double *y, double *out, double *p) {
     for (int j = 0; j < n; j++) out[j * n + i] = J[i * (n + g.n_pars) + j];
 }
 
+static void f_vjp(int n, double t, double *y, double *lam, double *p, double *dlam, double *dtheta) {
+  double J[MAX_V * 2 * MAX_V];
+  f_rhs_g(n, t, y, J, p);
+  for (int k = 0; k < n + g.n_pars; k++) {
+    double v = 0.0;
+    for (int i = 0; i < n; i++) v -= lam[i] * J[i * (n + g.n_pars) + k];
+    *(k < n ? &dlam[k] : &dtheta[k - n]) = v;
+  }
+}
+/* The derived values: the parameters in force, then time * the first variable. */
+static void f_derived(int n, double t, double *y, double *out, double *p) {
+  (void)n;
+  memcpy(out, p, (size_t)g.n_pars * sizeof(double));
+  out[g.n_pars] = t * y[0];
+}
+static void f_derived_g(int n, double t, double *y, double *out, double *p) {
+  (void)y, (void)p;
+  const int w = n + g.n_pars;
+  memset(out, 0, (size_t)(w * (g.n_pars + 1)) * sizeof(double));
+  for (int q = 0; q < g.n_pars; q++) out[q * w + n + q] = 1.0;
+  out[g.n_pars * w] = t;
+}
+static void f_derived_t(int n, double t, double *y, double *out, double *p) {
+  (void)n, (void)t, (void)p;
+  memset(out, 0, (size_t)g.n_pars * sizeof(double));
+  out[g.n_pars] = y[0];
+}
+
 static int slot(const char *name) {
   for (int i = 0; i < g.n_y; i++)
     if (strcmp(g.vars[i], name) == 0) return i;
@@ -285,7 +313,9 @@ static void build_model(const JVal *def, double *x, double *p) {
     for (int i = 0; i < g.n_y; i++) g.link[l * g.n_y + i] = link->vals[l]->vals[i]->num;
   g.model = (OtModel){.n_y = g.n_y, .n_pars = g.n_pars, .rhs = f_rhs, .jac = f_jac,
                       .aug_general = f_aug, .n_dir_p = g.n_pars, .dir_par = g.dir_par,
-                      .n_link = link ? link->n : 0, .link = g.link, .events = &g.ev};
+                      .n_link = link ? link->n : 0, .link = g.link, .events = &g.ev,
+                      .vjp = f_vjp, .n_derived = g.n_pars + 1, .derived = f_derived,
+                      .derived_grad = f_derived_g, .derived_dt = f_derived_t};
 }
 
 /* ------------------------------------------------------------------ */
@@ -295,7 +325,8 @@ static void build_model(const JVal *def, double *x, double *p) {
 typedef struct {
   int n;
   int node[MAX_ROWS];
-  double t[MAX_ROWS], x[MAX_ROWS][MAX_V], p[MAX_ROWS][MAX_V];
+  int op[MAX_ROWS];
+  double t[MAX_ROWS], t_local[MAX_ROWS], x[MAX_ROWS][MAX_V], p[MAX_ROWS][MAX_V];
   double S[MAX_ROWS][2 * MAX_V][MAX_V], P[MAX_ROWS][2 * MAX_V][MAX_V];
   int n_wrt, status[8], has_cp[8];
   double cp_x[8][MAX_V], cp_p[8][MAX_V];
@@ -303,11 +334,12 @@ typedef struct {
 
 static int on_row(void *ctx, int node, int op, double t_out, double t_local, const double *x,
                   const double *S, const double *p, const double *P) {
-  (void)op, (void)t_local;
   Got *G = (Got *)ctx;
   if (G->n == MAX_ROWS) return -1;
   G->node[G->n] = node;
   G->t[G->n] = t_out;
+  G->t_local[G->n] = t_local;
+  G->op[G->n] = op;
   memcpy(G->x[G->n], x, (size_t)g.n_y * sizeof(double));
   memcpy(G->p[G->n], p, (size_t)g.n_pars * sizeof(double));
   for (int r = 0; r < G->n_wrt; r++) {
@@ -454,6 +486,81 @@ static void check_flat(const char *name, const Wire *w, const double *x, const d
   ot_model_remove(h);
 }
 
+static int g_recomputed;
+
+/* The gradient of every value of every row equals its forward sensitivities; so do those of a
+ * tape that keeps the solves' starts only. */
+static void check_adjoint(const char *name, const Wire *w, const JVal *wrt, const OtStart *start,
+                          const OtOptions *opt, const Got *G, double rtol, double atol) {
+  OtTree T = w->T;
+  int flags[64], fired = 0, steady = 0;
+  for (int o = 0; o < T.n_ops; o++) {
+    flags[o] = T.op_code[o] == OT_INTEGRATE || T.op_code[o] == OT_STEADY ? OT_FLAG_TAPE : 0;
+    steady |= T.op_code[o] == OT_STEADY;
+  }
+  T.op_flags = flags;
+  const int nd = g.model.n_derived, m = g.n_y + nd;
+  for (int recompute = 0; recompute < 2; recompute++) {
+    static Got A;
+    memset(&A, 0, sizeof A);
+    OtSink sink = {&A, on_row, on_node, NULL};
+    OtTape *tape = NULL;
+    int rc = ot_run_taped_held(&g.model, 1, &T, start, opt, &sink, recompute ? 0.0 : -1.0, &tape);
+    if (rc != 0) {
+      FAIL("%s [solver %d]: ot_run_taped returned %d", name, opt->solver_id, rc);
+      return;
+    }
+    int same = A.n == G->n;
+    for (int k = 0; k < T.n_nodes; k++) {
+      fired |= A.status[k] == OT_EVENT_STEADY;
+      same &= A.status[k] == G->status[k];
+    }
+    if (steady && fired) {
+      if (ot_backward(tape, NULL, (double[2 * MAX_V]){0}, NULL) != OT_EVENT_STEADY)
+        FAIL("%s [solver %d]: ot_backward through a steady state's events", name, opt->solver_id);
+      ot_tape_free(tape);
+      continue;
+    }
+    if (!same) {
+      FAIL("%s [solver %d]: the taped run has %d rows, status %d", name, opt->solver_id, A.n, A.status[0]);
+      ot_tape_free(tape);
+      return;
+    }
+    const int len = ot_tape_cot_len(tape);
+    if (len != A.n * m) FAIL("%s: cotangents of %d values", name, len);
+    g_recomputed += recompute && ot_tape_recomputes(tape);
+    double *cot = (double *)calloc((size_t)(len > 0 ? len : 1), sizeof(double));
+    for (int r = 0; r < A.n && ot_tape_failed_node(tape) < 0; r++)
+      for (int i = 0; i < m; i++) {
+        double grad[2 * MAX_V], lam[MAX_V];
+        cot[r * m + i] = 1.0;
+        rc = ot_backward(tape, cot, grad, lam);
+        cot[r * m + i] = 0.0;
+        if (rc != 0) {
+          FAIL("%s [solver %d]: ot_backward returned %d", name, opt->solver_id, rc);
+          break;
+        }
+        for (int q = 0; q < opt->n_wrt; q++) {
+          const int k = slot(wrt->vals[q]->str), time = i == m - 1;
+          const double got = grad[q] + (k < g.n_y ? lam[k] : 0.0);
+          double want = time ? NAN : i < g.n_y ? G->S[r][q][i] : G->P[r][q][i - g.n_y];
+          if (time) {
+            /* t x0 at the local time; the output offset moves t too */
+            if (G->t_local[r] != G->t[r]) continue;
+            want = G->t[r] * G->S[r][q][0];
+            for (int o = 0; o < T.n_ops; o++)
+              if (G->op[r] == o && T.op_tau[o] >= 0) want -= T.dargs[T.op_tau[o] + 2 * opt->n_wrt + q] * G->x[r][0];
+          }
+          if (!(fabs(got - want) <= 10 * (rtol * fabs(want) + atol)))
+            FAIL("%s [solver %d%s]: row %d (t = %g) value %d d/d%s = %.12g, forward %.12g", name,
+                 opt->solver_id, recompute ? ", recompute" : "", r, G->t[r], i, wrt->vals[q]->str, got, want);
+        }
+      }
+    free(cot);
+    ot_tape_free(tape);
+  }
+}
+
 static void run_vector(const char *path) {
   JVal *v = jparse_file(path);
   if (!v) {
@@ -530,6 +637,7 @@ static void run_vector(const char *path) {
       check_values(name, solver, "checkpoint", jget(cps->vals[c], "p"), G.cp_x[k], G.cp_p[k], rtol, atol);
     }
     if (si == 0 && !wrt) check_flat(name, &w, x0, p0, &opt, &G);
+    if (wrt && solver != 1 && solver != 2) check_adjoint(name, &w, wrt, &start, &opt, &G, rtol, atol);
   }
   jfree(v);
 }
@@ -718,6 +826,7 @@ int main(void) {
     run_vector(files[i]);
     free(files[i]);
   }
+  if (g_recomputed == 0) FAIL("no vector exercised the recompute mode");
   test_state_round_trip();
   test_both_rows();
   test_interrupt();

@@ -104,8 +104,9 @@ single implementation behind native analysis runs and behind every C fit (`exp_w
   to `EMIT` / `DISCARD`: a run always starts fresh and only its variables carry over. Within a run,
   a `SET` that turns a condition true fires the event at the next op's start, and a `SET` of a
   parameter wins over an event's value. Each row carries the parameters in force when it was
-  recorded. Values only: `n_wrt > 0`, taped runs and `sink->traj` are `OT_UNSUPPORTED`, and so are
-  delayed events in a `STEADY`.
+  recorded. Forward sensitivities and taped runs go through the events; an event on the way to a
+  steady state has no adjoint (`OT_EVENT_STEADY`). `sink->traj` and delayed events in a `STEADY` are
+  `OT_UNSUPPORTED`.
 
 ## Adjoints (Phase 2)
 
@@ -142,7 +143,7 @@ partial taping. Solvers: those with a discrete adjoint (RADAU5, LSODA, CVODE BDF
 not where CVODES isn't compiled in, `MXS_NO_CVODES`: radau5.wasm). Tape memory: `max_tape_bytes`
 bounds the `INTEGRATE` tapes held together; above it the forward keeps only each op's start and
 the backward re-records one op at a time (≈ 2× forward cost); one op over the limit alone fails
-its node with `OT_TAPE_TOO_LARGE`. Any failed node makes `ot_backward` return its code
+its node with `OT_TAPE_TOO_LARGE` (with events: one stretch between them). Any failed node makes `ot_backward` return its code
 (`ot_tape_failed_node`): no partial gradient.
 
 The flat entry point keeps any number of live tapes, addressed by id: `ot_run_tree_taped` returns

@@ -138,7 +138,7 @@ enum {
 #define OT_EVENT_VALUE (-112)    /* a delay < 0 or not finite, an assigned value not finite */
 #define OT_EVENT_GRAZING (-113)  /* derivatives: the trigger is tangent to zero */
 #define OT_EVENT_TIED (-114)     /* derivatives: dependent simultaneous events */
-#define OT_EVENT_STEADY (-115)   /* adjoint of a steady state with events (reserved) */
+#define OT_EVENT_STEADY (-115)   /* adjoint: an event fired on the way to a steady state */
 #define OT_ABORTED (-199)       /* internal: a sink returned nonzero */
 
 /* ------------------------------------------------------------------ */
@@ -174,7 +174,7 @@ typedef void (*OtVjpFn)(int n, double t, double *x, double *lam, double *p, doub
 /*
  * The events of a model. Every function is a DerivedFn, fn(n_y, t, x, out, p); a grad writes
  * per output [d/dx (n_y), d/dp (n_pars)], a _dt the partial derivative by time. The gradients
- * may be NULL for runs of values; forward sensitivities need those of root, delay and assign (and
+ * may be NULL for runs of values; derivatives need those of root, delay and assign (and
  * the _dt of one that reads time) and aug_general with a direction for every assigned parameter.
  *
  * trigger decides *whether* an event fires: its sign changes in the event's direction (0 is no
@@ -239,8 +239,8 @@ typedef struct {
   /* ∂(derived)/∂t at fixed x and p, n_derived outputs; NULL: no derived value reads time.
    * ot_backward needs it where op_tau's dO isn't 0 (it can't tell that it is missing). */
   DerivedFn derived_dt;
-  /* NULL: no events (events.h has the rules). Taped runs and sink->traj are OT_UNSUPPORTED with
-   * a model that has events, sensitivities (n_wrt > 0) without the events' gradients too. */
+  /* NULL: no events (events.h has the rules). sink->traj is OT_UNSUPPORTED with a model that has
+   * events, and so are derivatives (n_wrt > 0, taped runs) without the events' gradients. */
   const OtEvents *events;
 } OtModel;
 
@@ -345,7 +345,8 @@ typedef struct OtTape OtTape;
  * default rows are read with it, as ot_run's). Needs OT_FLAG_TAPE on every INTEGRATE /
  * STEADY, vjp, jac and every SET function's grad, and a solver with a discrete adjoint
  * (RADAU5, LSODA, CVODE BDF / Adams; not DOP853 / DOPRI5, not CVODE where CVODES isn't
- * compiled in): else OT_UNSUPPORTED. The tape copies the tree and the model structs (the
+ * compiled in): else OT_UNSUPPORTED. An op of a model with events has one tape per stretch
+ * between events; a STEADY on whose way one fires fails its node with OT_EVENT_STEADY. The tape copies the tree and the model structs (the
  * functions and arrays they point to must outlive it). Returns ot_run's code; on 0 *out
  * gets the tape (also when nodes failed: ot_backward then reports the first).
  */
@@ -353,7 +354,8 @@ int ot_run_taped(const OtModel *models, int n_models, const OtTree *tree, const 
                  const OtOptions *opt, const OtSink *sink, OtTape **out);
 /* ot_run_taped whose INTEGRATE tapes may hold max_held_bytes together (< 0: no limit; 0:
  * the recompute mode from the first op with a tape) instead of opt->max_tape_bytes, which
- * still bounds each op's own tape (OT_TAPE_TOO_LARGE). ot_run_tree_taped's budget share. */
+ * still bounds each op's own tape (OT_TAPE_TOO_LARGE; with events each stretch's).
+ * ot_run_tree_taped's budget share. */
 int ot_run_taped_held(const OtModel *models, int n_models, const OtTree *tree,
                       const OtStart *start, const OtOptions *opt, const OtSink *sink,
                       double max_held_bytes, OtTape **out);

@@ -57,6 +57,14 @@ an `OtEvents`. The rules are in `events.h`; the choices behind them:
 - **Fits of models with events** run the sensitivities with every evaluation (`fit_tree.c`), so a
   trial point without a derivative is a rejected step instead of an accepted point with a zero
   Jacobian, which would look converged.
+- **Adjoints** don't have a second set of jump formulas: a taped run executes the code of the forward
+  sensitivities with rows that hold register numbers and logs every linear step (`OtEventLog`), and
+  the backward pass transposes the log. Between events it is the discrete adjoint: one tape per
+  stretch (`da_steps`), whose end, the event's time, is a point of the last step's dense output. In the
+  recompute mode a stretch is integrated again to its recorded times; events aren't searched again.
+  Two events are tied unless their times' derivatives are the same register or combination, which
+  can refuse a tie that forward sensitivities find equal in numbers. A steady state an event fired on the way
+  to has no adjoint (`OT_EVENT_STEADY`): nothing integrates its totals backwards.
 
 ## Open
 - Discontinuity tracking for DDEs (shares location machinery, O5).

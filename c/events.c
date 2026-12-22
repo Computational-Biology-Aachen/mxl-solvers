@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "discrete_adjoint.h"
 #include "interrupt.h"
 #include "solver_common.h"
 
@@ -241,7 +242,143 @@ void ot_event_rows_free(OtEventRows *r) {
   free(r->p);
   free(r->S);
   free(r->P);
+  free(r->entry);
+  free(r->mark);
   memset(r, 0, sizeof *r);
+}
+
+/* ------------------------------------------------------------------ */
+/* The log of a taped integration                                      */
+/* ------------------------------------------------------------------ */
+enum {
+  LOG_AT = 1, /* stretch: a solve (its number), or -1: rows of the state here */
+  LOG_MOVE,   /* from to f[n_y]            S += (to - from) f */
+  LOG_LINEAR, /* out tau dt g[n_y+n_pars]  out = g . (S, P) + dt tau */
+  LOG_SUM,    /* out a b                   out = a + b */
+  LOG_ASSIGN  /* slot reg                  the slot's row = reg */
+};
+
+void ot_event_log_free(OtEventLog *g) {
+  free(g->off);
+  free(g->d);
+  free(g->reg_entry);
+  memset(g, 0, sizeof *g);
+}
+
+/* A new entry with room for count doubles after its code; NULL out of memory. */
+static double *log_push(OtEventLog *g, int code, size_t count) {
+  if (g->n == g->cap) {
+    const int cap = g->cap ? 2 * g->cap : 16;
+    if (grow((void **)&g->off, sizeof(size_t), cap)) return NULL;
+    g->cap = cap;
+  }
+  if (g->len + 1 + count > g->cap_d) {
+    size_t cap = g->cap_d ? 2 * g->cap_d : 256;
+    while (cap < g->len + 1 + count) cap *= 2;
+    double *d = (double *)realloc(g->d, cap * sizeof(double));
+    if (!d) return NULL;
+    g->d = d;
+    g->cap_d = cap;
+  }
+  double *e = g->d + g->len;
+  g->off[g->n++] = g->len;
+  g->len += 1 + count;
+  e[0] = code;
+  return e + 1;
+}
+
+int ot_event_log_register(OtEventLog *g) {
+  if (g->n_reg + 1 >= g->cap_reg) {
+    const int cap = g->cap_reg ? 2 * g->cap_reg : 16;
+    if (grow((void **)&g->reg_entry, sizeof(int), cap)) return OT_NO_MEMORY;
+    g->cap_reg = cap;
+  }
+  g->reg_entry[++g->n_reg] = -1;
+  return g->n_reg;
+}
+
+/* The register the next entry writes. */
+static int log_out(OtEventLog *g) {
+  const int r = ot_event_log_register(g);
+  if (r > 0) g->reg_entry[r] = g->n;
+  return r;
+}
+
+int ot_event_log_move(OtEventLog *g, const OtModel *M, double t, double *x, double *p, int from,
+                      int to) {
+  if (from == to) return 0;
+  double *e = log_push(g, LOG_MOVE, 2 + (size_t)M->n_y);
+  if (!e) return OT_NO_MEMORY;
+  e[0] = from;
+  e[1] = to;
+  M->rhs(M->n_y, t, x, e + 2, p);
+  return 0;
+}
+
+static int near_equal(double a, double b) {
+  return a == b || fabs(a - b) <= 1e-9 * (fabs(a) + fabs(b));
+}
+
+/* Whether two registers are the same function of S and P: nothing changed those in between. */
+static int same_register(const OtEventLog *g, int a, int b, int n_g) {
+  if (a == b) return 1;
+  if (a == 0 || b == 0 || g->reg_entry[a] < 0 || g->reg_entry[b] < 0) return 0;
+  const int ia = g->reg_entry[a], ib = g->reg_entry[b];
+  const double *ea = g->d + g->off[ia], *eb = g->d + g->off[ib];
+  if (ea[0] != eb[0]) return 0;
+  if (ea[0] == LOG_SUM)
+    return same_register(g, (int)ea[2], (int)eb[2], n_g) && same_register(g, (int)ea[3], (int)eb[3], n_g);
+  if (ea[0] != LOG_LINEAR) return 0;
+  for (int i = ia < ib ? ia : ib; i < (ia < ib ? ib : ia); i++)
+    if (g->d[g->off[i]] != LOG_LINEAR && g->d[g->off[i]] != LOG_SUM) return 0;
+  if (!same_register(g, (int)ea[2], (int)eb[2], n_g)) return 0;
+  for (int k = 3; k < 4 + n_g; k++)
+    if (!near_equal(ea[k], eb[k])) return 0;
+  return 1;
+}
+
+int ot_event_log_vjp(const OtEventLog *g, int from, int to, int n_y, int n_pars, double *lam,
+                     double *mu, double *reg,
+                     int (*at)(void *ctx, int entry, int stretch, double *lam, double *mu), void *ctx) {
+  for (int i = to - 1; i >= from; i--) {
+    const double *e = g->d + g->off[i] + 1;
+    switch ((int)e[-1]) {
+      case LOG_AT: {
+        const int rc = at(ctx, i, (int)e[0], lam, mu);
+        if (rc != 0) return rc;
+        break;
+      }
+      case LOG_MOVE: {
+        double c = 0.0;
+        for (int k = 0; k < n_y; k++)
+          if (lam[k] != 0.0) c += lam[k] * e[2 + k];
+        reg[(int)e[1]] += c;
+        reg[(int)e[0]] -= c;
+        break;
+      }
+      case LOG_LINEAR: {
+        const double c = reg[(int)e[0]];
+        if (c == 0.0) break;
+        reg[(int)e[1]] += c * e[2];
+        for (int k = 0; k < n_y; k++) lam[k] += c * e[3 + k];
+        for (int q = 0; q < n_pars; q++) mu[q] += c * e[3 + n_y + q];
+        break;
+      }
+      case LOG_SUM: {
+        const double c = reg[(int)e[0]];
+        reg[(int)e[1]] += c;
+        reg[(int)e[2]] += c;
+        break;
+      }
+      default: { /* LOG_ASSIGN */
+        const int j = (int)e[0];
+        double *v = j < n_y ? &lam[j] : &mu[j - n_y];
+        reg[(int)e[1]] += *v;
+        *v = 0.0;
+      }
+    }
+  }
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -287,6 +424,11 @@ typedef struct {
   double *ran_tau;
   double *f, *grads, *dts;
   const double *dtau0; /* the start's */
+  /* taped: nw = 1, and every row above holds a register's number instead of a derivative */
+  OtEventLog *log;
+  int *moves;      /* n_pars: a parameter in force that depends on theta */
+  int entry;       /* the solve's */
+  int log_rc;      /* the log ran out of memory */
 } Run;
 
 /* The window at t after a step h (events.h). */
@@ -336,12 +478,13 @@ static int row_push(Run *R, double t, const double *x, int pt) {
     if (r->n_snap == r->cap_snap) {
       const int cap = r->cap_snap ? 2 * r->cap_snap : 4;
       if (grow((void **)&r->p, np * sizeof(double), cap) ||
-          (nw > 0 && grow((void **)&r->P, nw * np * sizeof(double), cap)))
+          (nw > 0 && !R->log && grow((void **)&r->P, nw * np * sizeof(double), cap)))
         return OT_NO_MEMORY;
       r->cap_snap = cap;
     }
     memcpy(r->p + (size_t)r->n_snap * np, R->p, np * sizeof(double));
-    if (nw > 0) memcpy(r->P + (size_t)r->n_snap * nw * np, R->P, nw * np * sizeof(double));
+    if (nw > 0 && !R->log)
+      memcpy(r->P + (size_t)r->n_snap * nw * np, R->P, nw * np * sizeof(double));
     R->snap = r->n_snap++;
   }
   if (r->n == r->cap) {
@@ -349,13 +492,23 @@ static int row_push(Run *R, double t, const double *x, int pt) {
     if (grow((void **)&r->t, sizeof(double), cap) ||
         grow((void **)&r->x, n * sizeof(double), cap) ||
         grow((void **)&r->pt, sizeof(int), cap) || grow((void **)&r->snap, sizeof(int), cap) ||
-        (nw > 0 && grow((void **)&r->S, nw * n * sizeof(double), cap)))
+        (nw > 0 && !R->log && grow((void **)&r->S, nw * n * sizeof(double), cap)) ||
+        (R->log && (grow((void **)&r->entry, sizeof(int), cap) || grow((void **)&r->mark, sizeof(int), cap))))
       return OT_NO_MEMORY;
     r->cap = cap;
   }
   r->t[r->n] = t;
   memcpy(r->x + (size_t)r->n * n, x, n * sizeof(double));
-  if (nw > 0) {
+  if (R->log) {
+    r->entry[r->n] = R->solving ? R->entry : R->log->n;
+    r->mark[r->n] = R->solving ? da_point(t) : -1;
+    if (R->solving && r->mark[r->n] < 0) return OT_NO_MEMORY; /* the solve returns the code */
+    if (!R->solving) {
+      double *e = log_push(R->log, LOG_AT, 1);
+      if (!e) return OT_NO_MEMORY;
+      e[0] = -1.0;
+    }
+  } else if (nw > 0) {
     double *S = r->S + (size_t)r->n * nw * n;
     if (R->solving)
       unpack(R, x, S);
@@ -558,6 +711,7 @@ static int on_step(void *ctx, double t_old, double t, const double *y, const Mxs
       } else if (R->rows) {
         R->rc = row_push(R, te, xe, -1);
       }
+      if (R->log && R->rc == 0 && da_point(te) < 0) R->rc = OT_NO_MEMORY;
       return 1;
     }
     if (te == t) break;
@@ -650,6 +804,13 @@ typedef struct {
 static void move_with(Run *R, const double *dtau) {
   const int n = R->n_y;
   int differs = 0;
+  if (R->log) {
+    const double to = dtau ? dtau[0] : 0.0;
+    if (ot_event_log_move(R->log, R->M, R->t, R->x, R->p, (int)R->tau[0], (int)to) != 0)
+      R->log_rc = OT_NO_MEMORY;
+    R->tau[0] = to;
+    return;
+  }
   for (int r = 0; r < R->nw; r++) differs |= (dtau ? dtau[r] : 0.0) != R->tau[r];
   if (!differs) return;
   R->M->rhs(n, R->t, R->x, R->f, R->p);
@@ -661,8 +822,45 @@ static void move_with(Run *R, const double *dtau) {
   }
 }
 
+/* Taped: the register of scale (g . (S, P) + dt tau). */
+static double log_linear(Run *R, const double *g, double dt, double scale) {
+  const int n = R->n_y, tau = dt != 0.0 ? (int)R->tau[0] : 0;
+  int any = tau != 0;
+  for (int i = 0; i < R->n_g && !any; i++) any = g[i] != 0.0 && (i < n || R->moves[i - n]);
+  if (!any) return 0.0;
+  const int out = log_out(R->log);
+  double *e = out > 0 ? log_push(R->log, LOG_LINEAR, 3 + (size_t)R->n_g) : NULL;
+  if (!e) {
+    R->log_rc = OT_NO_MEMORY;
+    return 0.0;
+  }
+  e[0] = out;
+  e[1] = tau;
+  e[2] = tau != 0 ? scale * dt : 0.0;
+  for (int i = 0; i < R->n_g; i++)
+    e[3 + i] = g[i] != 0.0 && (i < n || R->moves[i - n]) ? scale * g[i] : 0.0;
+  return out;
+}
+
+/* a + b of two rows. */
+static double add_rows(Run *R, double a, double b) {
+  if (!R->log) return a + b;
+  if (a == 0.0 || b == 0.0) return a + b;
+  const int out = log_out(R->log);
+  double *e = out > 0 ? log_push(R->log, LOG_SUM, 3) : NULL;
+  if (!e) {
+    R->log_rc = OT_NO_MEMORY;
+    return 0.0;
+  }
+  e[0] = out;
+  e[1] = a;
+  e[2] = b;
+  return out;
+}
+
 /* The derivative of a value with gradient g and time derivative dt along direction r. */
-static double along(const Run *R, const double *g, double dt, int r) {
+static double along(Run *R, const double *g, double dt, int r) {
+  if (R->log) return log_linear(R, g, dt, 1.0);
   const double *S = R->S + (size_t)r * R->n_y, *P = R->P + (size_t)r * R->n_pars;
   double d = dt * R->tau[r];
   for (int i = 0; i < R->n_y; i++)
@@ -700,8 +898,9 @@ static void value_rows(Run *R, int e, double *d_delay, double *rows) {
       rows[(size_t)r * R->na + k] = along(R, R->grads + (size_t)k * R->n_g, R->dts[k], r);
 }
 
-static int same_tau(const double *a, const double *b, int nw) {
-  for (int r = 0; r < nw; r++)
+static int same_tau(const Run *R, const double *a, const double *b) {
+  if (R->log) return same_register(R->log, (int)a[0], (int)b[0], R->n_g);
+  for (int r = 0; r < R->nw; r++)
     if (fabs(a[r] - b[r]) > 1e-9 * (fabs(a[r]) + fabs(b[r]))) return 0;
   return 1;
 }
@@ -729,7 +928,7 @@ static int check_tied(Run *R, int e, int reads, int writes, int *stale) {
   for (int k = 0; k < R->ne; k++) {
     if (!R->ran[k]) continue;
     const int reads_k = reads && touches(R->E, k, e, 0);
-    if (same_tau(R->ran_tau + (size_t)k * nw, R->tau, nw)) {
+    if (same_tau(R, R->ran_tau + (size_t)k * nw, R->tau)) {
       wrote |= reads_k;
       continue;
     }
@@ -786,8 +985,12 @@ static int crossing_dtau(Run *R, const int *firing) {
     }
     double *dtau = R->ev_dtau + (size_t)e * nw;
     if (best < 0 && (flat || !step)) return OT_EVENT_GRAZING;
+    const double *g = R->grads + (size_t)(best < 0 ? 0 : best) * R->n_g;
     for (int r = 0; r < nw; r++) /* tau is 0 here, so along() has no time term */
-      dtau[r] = best < 0 ? 0.0 : -along(R, R->grads + (size_t)best * R->n_g, 0.0, r) / best_D;
+      dtau[r] = best < 0 ? 0.0 : R->log ? log_linear(R, g, 0.0, -1.0 / best_D) : -along(R, g, 0.0, r) / best_D;
+    /* equal ones by one name, so that S doesn't move between them */
+    for (int k = 0; k < e && R->log; k++)
+      if (firing[k] && same_tau(R, R->ev_dtau + k, dtau)) dtau[0] = R->ev_dtau[k];
   }
   return 0;
 }
@@ -846,6 +1049,17 @@ static int assign_values(Run *R, int e, const double *values, const double *rows
       R->st->p_set[j - R->n_y] = 1;
       R->st->p_value[j - R->n_y] = R->p[j - R->n_y] = values[k];
       R->snap = -1; /* later rows have these parameters */
+    }
+    if (R->log) {
+      double *a = log_push(R->log, LOG_ASSIGN, 2);
+      if (!a) return OT_NO_MEMORY;
+      a[0] = j;
+      a[1] = rows[k];
+      if (j >= R->n_y) {
+        R->st->p_dp[j - R->n_y] = rows[k];
+        R->moves[j - R->n_y] = rows[k] != 0.0;
+      }
+      continue;
     }
     for (int r = 0; r < R->nw; r++) {
       const double d = rows[(size_t)r * R->na + k];
@@ -1011,7 +1225,7 @@ static int run_instant(Run *R, const int *firing, int *jumped) {
       st->pend_trigger[k] = R->t;
       if (na > 0)
         memcpy(st->pend_values + (size_t)k * na, vals, (size_t)na * sizeof(double));
-      for (size_t r = 0; r < nw; r++) st->pend_dtau[(size_t)k * nw + r] = vtau[r] + vdelay[r];
+      for (size_t r = 0; r < nw; r++) st->pend_dtau[(size_t)k * nw + r] = add_rows(R, vtau[r], vdelay[r]);
       if (nw > 0) memcpy(st->pend_rows + (size_t)k * nwa, vrows, nwa * sizeof(double));
       continue;
     }
@@ -1070,6 +1284,7 @@ static int fire(Run *R, const int *firing, int crossed) {
   }
   if ((rc = run_instant(R, firing, &jumped)) != 0) return rc;
   move_with(R, NULL);
+  if (R->log_rc != 0) return R->log_rc;
   for (int e = 0; e < R->ne; e++)
     if (firing[e])
       R->st->ahead[e] = crossed && sgn(R->trig0[e]) == -firing[e] ? firing[e] : 0;
@@ -1118,7 +1333,7 @@ static int begin(Run *R) {
 
 int ot_events_differentiable(const OtModel *M) {
   const OtEvents *E = M->events;
-  if (!M->aug_general || (E->n_roots > 0 && !E->root.grad)) return 0;
+  if (E->n_roots > 0 && !E->root.grad) return 0;
   if (E->assign_start[E->n_events] > 0 && !E->assign.grad) return 0;
   for (int e = 0; e < E->n_events; e++)
     if ((E->flags[e] & OT_EV_DELAYED) && !E->delay.grad) return 0;
@@ -1142,9 +1357,11 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
   R.t = t0, R.x = x;
   R.rows = rows, R.n_grid = n_grid, R.grid = grid, R.snap = -1, R.row0 = rows ? rows->n : 0;
   const int n = R.n_y, ne = R.ne, nr = R.nr, np = R.n_pars;
-  const int nw = R.nw = sens ? st->n_wrt : 0, nd = nw > 0 ? M->n_dir_p : 0;
-  if (nw > 0 && !ot_events_differentiable(M)) return OT_UNSUPPORTED;
-  R.n_z = nw > 0 ? n * (1 + nd + nw) : n;
+  R.log = sens ? sens->log : NULL;
+  const int nw = R.nw = sens ? st->n_wrt : 0, nd = nw > 0 && !R.log ? M->n_dir_p : 0;
+  if (R.log && nw != 1) return OT_BAD_TREE;
+  if (nw > 0 && (!ot_events_differentiable(M) || (!R.log && !M->aug_general))) return OT_UNSUPPORTED;
+  R.n_z = nw > 0 && !R.log ? n * (1 + nd + nw) : n;
   R.n_g = n + np;
   int n_out = nr > ne ? nr : ne; /* outputs of the largest gradient */
   if (R.na > n_out) n_out = R.na;
@@ -1154,7 +1371,7 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
                                : (size_t)R.n_z + (size_t)nw * (np + nd + 2 + 2 * (size_t)ne) + n +
                                      (size_t)n_out * (1 + (size_t)R.n_g);
   double *d = (double *)calloc(len + len_s + 1, sizeof(double));
-  int *iw = (int *)calloc(nz(nr + 3 * ne), sizeof(int));
+  int *iw = (int *)calloc(nz(nr + 3 * ne + (R.log ? np : 0)), sizeof(int));
   int rc = 0;
   if (!d || !iw) {
     rc = OT_NO_MEMORY;
@@ -1191,7 +1408,14 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
     R.grads = R.dts + n_out;
     R.S = sens->S;
     R.dtau0 = sens->dtau ? sens->dtau : R.tau + nw;
-    ot_event_state_dparams(st, sens->P, R.P);
+    if (R.log) {
+      R.tau[1] = sens->start;
+      R.dtau0 = R.tau + 1;
+      R.moves = R.ran + ne;
+      for (int q = 0; q < np; q++) R.moves[q] = st->p_set[q] ? st->p_dp[q] != 0.0 : sens->moves[q];
+    } else {
+      ot_event_state_dparams(st, sens->P, R.P);
+    }
   }
 
   if (rows && n_grid < 0 && (rc = row_push(&R, t0, x, -1)) != 0) goto done;
@@ -1221,15 +1445,31 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
     if (t1 - R.t <= 100.0 * DBL_EPSILON * fmax(fabs(R.t), fabs(t1))) break;
     double stop = next_stop(&R, t1, w);
     if (t1 - stop <= 100.0 * DBL_EPSILON * fabs(t1)) stop = t1;
-    if (nw > 0 && (rc = pack(&R)) != 0) goto done;
+    if (R.log) {
+      R.entry = R.log->n;
+      double *e = log_push(R.log, LOG_AT, 1);
+      if (!e) {
+        rc = OT_NO_MEMORY;
+        goto done;
+      }
+      e[0] = sens->n_stretch++;
+      memcpy(R.z, x, (size_t)n * sizeof(double));
+    } else if (nw > 0 && (rc = pack(&R)) != 0) {
+      goto done;
+    }
     R.solving = 1;
     set_step_hook(on_step, &R);
     const int code = solve(ctx, R.t, stop, R.z, R.p);
     set_step_hook(NULL, NULL);
     R.solving = 0;
-    const double *end = code == MXS_HOOK_STOP && R.rc == 0 ? R.x_hit : R.z;
+    /* (a tape's solve leaves the state it stopped at in z) */
+    const double *end = code == MXS_HOOK_STOP && R.rc == 0 && !R.log ? R.x_hit : R.z;
     if (end != x) memcpy(x, end, (size_t)n * sizeof(double));
-    if (nw > 0) unpack(&R, end, R.S);
+    if (nw > 0 && !R.log) unpack(&R, end, R.S);
+    if (R.log && code < 0) {
+      rc = code;
+      goto done;
+    }
     if (R.rc != 0) {
       rc = R.rc;
       goto done;

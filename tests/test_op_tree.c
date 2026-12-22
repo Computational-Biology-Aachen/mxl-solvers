@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "conformance/models.h"
+#include "interrupt.h"
 #include "json_min.h"
 #include "op_tree.h"
 
@@ -1751,6 +1752,23 @@ static void test_flat_tapes(void) {
   ot_tape_free_flat(b);
   ok &= bytes_a > 0 && bytes_b > 0 && ga != 0.0 && gb != 0.0;
   flat_check(ok, "a tape alone");
+
+  /* interrupt.h: the node's status is MXS_INTERRUPTED, forward and backward */
+  int status[1] = {0}, stopped = -1;
+  mxs_interrupt = 1;
+  ok = flat_decay_run(ha, 0.5, big, &stopped) == 0;
+  ot_result_get_status(status);
+  ok &= status[0] == MXS_INTERRUPTED && ot_tape_failed_node_flat(stopped) == 0;
+  mxs_interrupt = 0;
+  ot_tape_free_flat(stopped);
+  ok &= flat_decay_run(ha, 0.5, big, &a) == 0;
+  mxs_interrupt = 1;
+  double gi, li;
+  ok &= flat_decay_backward(a, &gi, &li) == MXS_INTERRUPTED;
+  mxs_interrupt = 0;
+  ok &= flat_decay_backward(a, &gi, &li) == 0 && gi == ga && li == la;
+  ot_tape_free_flat(a);
+  flat_check(ok, "interrupted forward and backward, then a normal one");
 
   /* interleaved: run A, run B, backward A, backward B */
   double g2, l2;

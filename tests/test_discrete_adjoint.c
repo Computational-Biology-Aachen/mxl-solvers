@@ -11,6 +11,7 @@
 
 #include "discrete_adjoint.h"
 #include "finite_jacobian.h"
+#include "interrupt.h"
 
 static int failures;
 static int g_method = DA_METHOD_RADAU5;
@@ -628,6 +629,78 @@ static void check_infinite_vjp(void) {
   }
 }
 
+/* y'' = -y; the RHS / vjp sets the interrupt flag at evaluation g_interrupt_at, as another
+ * thread would (interrupt.h). */
+static long g_evals, g_interrupt_at;
+static void osc(int n, double t, double *y, double *f, double *p) {
+  (void)n;
+  (void)t;
+  if (++g_evals == g_interrupt_at) mxs_interrupt = 1;
+  f[0] = y[1];
+  f[1] = -p[0] * y[0];
+}
+static void osc_jac(int n, double t, double *y, double *J, double *p) {
+  (void)n;
+  (void)t;
+  (void)y;
+  J[0] = 0;
+  J[1] = -p[0];
+  J[2] = 1;
+  J[3] = 0;
+}
+static void osc_adjoint(int n, double t, double *y, double *lam, double *p, double *dlam,
+                        double *dtheta) {
+  (void)n;
+  (void)t;
+  if (++g_evals == g_interrupt_at) mxs_interrupt = 1;
+  dlam[0] = p[0] * lam[1];
+  dlam[1] = -lam[0];
+  dtheta[0] = lam[1] * y[0];
+}
+
+static int osc_forward(double t_end, double *pred, DaTape **tape) {
+  const double y0[2] = {1, 0}, pars[1] = {1.0};
+  const int kind[2] = {0, 0}, index[2] = {0, 1};
+  g_evals = 0;
+  *tape = NULL;
+  return da_forward((intptr_t)osc, (intptr_t)osc_jac, 0, g_method, 2, 0.0, y0, 1, 1, &t_end, pars,
+                    1, &t_end, 2, kind, index, 0, 1e-8, 1e-8, 2000000000, DA_FORWARD_JAC, 1.0, 0.0,
+                    pred, tape);
+}
+
+static void check_interrupt(void) {
+  double pred[2], ref[2], grad[1], again[1], lam0[2];
+  const double cot[2] = {1, 1};
+  DaTape *tape;
+  g_interrupt_at = 5000;
+  int st = osc_forward(1e12, pred, &tape);
+  long later = g_evals - g_interrupt_at;
+  int ok = st == MXS_INTERRUPTED && tape == NULL && later < 100;
+  mxs_interrupt = 0;
+
+  g_interrupt_at = -1;
+  ok &= osc_forward(1000.0, ref, &tape) == 0;
+  ok &= da_backward(tape, (intptr_t)osc_adjoint, 0, 1, cot, grad, lam0) == 0;
+  g_evals = 0;
+  g_interrupt_at = 200;
+  ok &= da_backward(tape, (intptr_t)osc_adjoint, 0, 1, cot, again, lam0) == MXS_INTERRUPTED;
+  long back = g_evals - g_interrupt_at;
+  ok &= back >= 0 && back < 100;
+  mxs_interrupt = 0;
+  g_interrupt_at = -1;
+  /* the tape is still usable */
+  ok &= da_backward(tape, (intptr_t)osc_adjoint, 0, 1, cot, again, lam0) == 0 && again[0] == grad[0];
+  mxs_interrupt = 1;
+  const double pars[1] = {1.0}, y0[2] = {1, 0};
+  ok &= da_replay(tape, pars, y0, pred) == MXS_INTERRUPTED;
+  mxs_interrupt = 0;
+  ok &= da_replay(tape, pars, y0, pred) == 0;
+  da_free(tape);
+  printf("%s %s interrupted: forward after %ld, backward after %ld more evaluations\n",
+         ok ? "ok  " : "FAIL", METHOD_NAMES[g_method], later, back);
+  if (!ok) failures++;
+}
+
 int main(void) {
   for (g_method = DA_METHOD_RADAU5; g_method <= DA_METHOD_CVODE_ADAMS; g_method++) {
     /* The solvers' own Newton tolerance, and one 1000x tighter, where the gradient agrees
@@ -645,6 +718,7 @@ int main(void) {
       }
     }
     check_tape_limit();
+    check_interrupt();
   }
   check_nan_jacobian();
   check_one_sided_jacobian();

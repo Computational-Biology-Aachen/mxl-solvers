@@ -69,7 +69,7 @@ build/test_cvodes: tests/test_cvodes.c $(SOLVERS) $(SUNDIALS) $(CVODES) $(wildca
 	$(CC) $(CFLAGS) -w $(INC) -o $@ tests/test_cvodes.c $(SOLVERS) $(SUNDIALS) $(CVODES) -lm
 
 # Discrete adjoint (discretise-then-optimise) over taped RADAU5 steps and LSODA / CVODES operation logs.
-DISCRETE = c/discrete_adjoint.c
+DISCRETE = c/discrete_adjoint.c c/solver_common.c
 
 build/test_discrete_adjoint: tests/test_discrete_adjoint.c $(SOLVERS) $(SUNDIALS) $(DISCRETE) $(wildcard c/*.h)
 	mkdir -p build

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "interrupt.h"
 #include "solver_common.h"
 
 typedef int (*RunFn)(int n, double t_start, double t_end, double *y, double *rpar, double rtol, double atol,
@@ -385,6 +386,46 @@ static void grid_is_consumed(const Method *m) {
           out.n_out);
 }
 
+/* y'' = -y; the RHS itself sets the interrupt flag at its interrupt_at-th evaluation, as
+ * another thread would. */
+static long interrupt_at;
+static void oscillator(int n, double t, double *y, double *dy, double *p) {
+    (void)n; (void)p;
+    note(t);
+    if (nfev == interrupt_at) mxs_interrupt = 1;
+    dy[0] = y[1];
+    dy[1] = -y[0];
+}
+
+/* interrupt.h: a solve that would run (nearly) forever stops within a few steps, one started
+ * while the flag is set right away, and after a reset the driver works as before. */
+static void interrupted(const Method *m) {
+    double p = 0.0, grid[2] = {0.0, 1e12}, ref[2] = {1.0, 0.0}, y[2] = {1.0, 0.0};
+    interrupt_at = -1;
+    solve(m, oscillator, 2, 0.0, 10.0, ref, &p, 1e-8, 1e-8, 0.0, 0, NULL, 0);
+
+    for (int g = 0; g < 2; g++) {
+        double z[2] = {1.0, 0.0};
+        interrupt_at = 5000;
+        int rc = solve(m, oscillator, 2, 0.0, 1e12, z, &p, 1e-8, 1e-8, 0.0, 2000000000, g ? grid : NULL, 2);
+        mxs_interrupt = 0;
+        check(m->name, g ? "interrupted on a grid: code -97" : "interrupted: code -97", rc == MXS_INTERRUPTED, "(rc %.0f)", rc);
+        check(m->name, "  soon after the flag was set", nfev - interrupt_at < 100, "(%.0f evaluations later)",
+              (double)(nfev - interrupt_at));
+    }
+
+    double z[2] = {1.0, 0.0};
+    interrupt_at = -1;
+    mxs_interrupt = 1;
+    int rc = solve(m, oscillator, 2, 0.0, 1e12, z, &p, 1e-8, 1e-8, 0.0, 2000000000, NULL, 0);
+    mxs_interrupt = 0;
+    check(m->name, "interrupted before the start", rc == MXS_INTERRUPTED && z[0] == 1.0 && nfev < 10,
+          "(%.0f evaluations)", (double)nfev);
+
+    rc = solve(m, oscillator, 2, 0.0, 10.0, y, &p, 1e-8, 1e-8, 0.0, 0, NULL, 0);
+    check(m->name, "the next solve is bit-identical", rc == 1 && y[0] == ref[0] && y[1] == ref[1], "(rc %.0f)", rc);
+}
+
 int main(void) {
     for (int k = 0; k < N_METHODS; k++) {
         const Method *m = &METHODS[k];
@@ -402,6 +443,7 @@ int main(void) {
         deterministic(m);
         empty_state(m);
         grid_is_consumed(m);
+        interrupted(m);
     }
     printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

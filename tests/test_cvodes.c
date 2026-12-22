@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "cvodes_wrapper.h"
+#include "interrupt.h"
 
 static int failures;
 static void check(const char *name, int ok, double err, double limit) {
@@ -169,10 +170,60 @@ static void test_contract(void) {
     free_output();
 }
 
+/* y'' = -p y and its sensitivity to p; the RHS sets the interrupt flag at evaluation
+ * interrupt_at, as another thread would (interrupt.h). */
+static long n_eval, interrupt_at;
+static void osc(int n, double t, double *y, double *dy, double *p) {
+    (void)n; (void)t;
+    if (++n_eval == interrupt_at) mxs_interrupt = 1;
+    dy[0] = y[1];
+    dy[1] = -p[0] * y[0];
+}
+static void osc_aug(int n, double t, double *y, double *dy, double *p) {
+    (void)n; (void)t;
+    dy[0] = y[1];
+    dy[1] = -p[0] * y[0];
+    dy[2] = y[3];
+    dy[3] = -p[0] * y[2] - y[0];
+}
+static int osc_run(int sens, int adams, double t_end, double *y) {
+    double p[1] = {1.0};
+    n_eval = 0;
+    init_output(0, sens ? 4 : 2);
+    set_model_fn_ptr(osc);
+    int rc = sens ? run_cvode_sens(2, 1, osc, NULL, osc_aug, CVS_SIMULTANEOUS, adams, 0.0, t_end, y, p, 1e-8, 1e-8,
+                                   0.0, 2000000000, NULL)
+                  : run_cvode(2, 0.0, t_end, y, p, 1e-8, 1e-8, 0.0, 2000000000, adams);
+    free_output();
+    return rc;
+}
+static void test_interrupt(void) {
+    for (int k = 0; k < 4; k++) {
+        const int sens = k / 2, adams = k % 2;
+        double ref[4] = {1, 0, 0, 0}, y[4] = {1, 0, 0, 0}, z[4] = {1, 0, 0, 0}, w[4] = {1, 0, 0, 0};
+        interrupt_at = -1;
+        osc_run(sens, adams, 10.0, ref);
+        interrupt_at = 5000;
+        int rc = osc_run(sens, adams, 1e12, z);
+        long later = n_eval - interrupt_at;
+        /* still set: the next solve doesn't start */
+        int rc2 = osc_run(sens, adams, 1e12, w);
+        int none = w[0] == 1.0 && n_eval < 10;
+        mxs_interrupt = 0;
+        interrupt_at = -1;
+        int rc3 = osc_run(sens, adams, 10.0, y);
+        check(sens ? "interrupted sensitivities: -97 soon after the flag" : "interrupted: -97 soon after the flag",
+              rc == MXS_INTERRUPTED, (double)later, 100);
+        check("  a solve started while it is set, then a reset",
+              rc2 == MXS_INTERRUPTED && none && rc3 == 1 && memcmp(y, ref, sizeof y) == 0, 0, 0);
+    }
+}
+
 int main(void) {
     test_decay();
     test_robertson();
     test_contract();
+    test_interrupt();
     printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -93,8 +93,8 @@ single implementation behind native analysis runs and behind every C fit (`exp_w
 - **Steady state.** Windows (fresh solves of 100 time units, at most `t_max`, converged when
   `‖Δy‖₂ < tol`, optionally relative) or the RHS criterion. Sensitivities by the implicit
   function theorem with the host's link matrix L for conserved moieties
-  (`lstsq([J; L], [-∂f/∂p · P; L · S_pre])`, Householder QR with pivoting, rank deficiency is
-  `OT_SINGULAR`), or by integrating them along (`OT_SS_SENS_INTEGRATE`, what fits use).
+  (`lstsq([J; L], [-∂f/∂p · P; L · S_pre])`, Householder QR with column scaling and pivoting,
+  rank deficiency is `OT_SINGULAR`), or by integrating them along (`OT_SS_SENS_INTEGRATE`, what fits use).
 
 - **Events.** `ot_model_set_events` attaches compiled event functions to a handle (ABI 17); the
   tree's wire format doesn't change. `INTEGRATE` and `STEADY` of such a model run through the event

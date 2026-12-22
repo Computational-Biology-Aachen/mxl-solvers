@@ -1650,6 +1650,108 @@ static void test_singular_derived_dt(void) {
   }
 }
 
+/* x' = v - K x, y' = K x - r (y - z), z' = r (y - z) - d z with a fast K: J's pivots go down to
+ * about d / K, yet x = v / K, z = v / d, y = z + v / r is unique. p = (v, K, d, r), θ = (v, d). */
+static void fast_rhs(int n, double t, double *y, double *f, double *p) {
+  (void)n, (void)t;
+  const double ex = p[3] * (y[1] - y[2]);
+  f[0] = p[0] - p[1] * y[0];
+  f[1] = p[1] * y[0] - ex;
+  f[2] = ex - p[2] * y[2];
+}
+static void fast_jac(int n, double t, double *y, double *J, double *p) {
+  (void)n, (void)t, (void)y;
+  const double col[9] = {-p[1], p[1], 0, 0, -p[3], p[3], 0, p[3], -p[3] - p[2]};
+  memcpy(J, col, sizeof col);
+}
+static void fast_aug(int n, double t, double *z, double *f, double *p) {
+  fast_rhs(3, t, z, f, p);
+  for (int j = 1; j < n / 3; j++) {
+    const double *s = z + 3 * j, ex = p[3] * (s[1] - s[2]);
+    f[3 * j] = -p[1] * s[0] + (j == 1 ? 1.0 : 0.0);
+    f[3 * j + 1] = p[1] * s[0] - ex;
+    f[3 * j + 2] = ex - p[2] * s[2] - (j == 2 ? z[2] : 0.0);
+  }
+}
+static void fast_vjp(int n, double t, double *y, double *lam, double *p, double *gx, double *gp) {
+  (void)n, (void)t;
+  gx[0] = p[1] * (lam[0] - lam[1]);
+  gx[1] = p[3] * (lam[1] - lam[2]);
+  gx[2] = p[3] * (lam[2] - lam[1]) + p[2] * lam[2];
+  gp[0] = -lam[0];
+  gp[1] = y[0] * (lam[0] - lam[1]);
+  gp[2] = y[2] * lam[2];
+  gp[3] = (y[1] - y[2]) * (lam[1] - lam[2]);
+}
+
+static double g_fast_S[6];
+static int g_fast_status;
+static int fast_row(void *ctx, int node, int op, double t_out, double t_local, const double *x,
+                    const double *S, const double *p, const double *P) {
+  (void)ctx, (void)node, (void)op, (void)t_out, (void)t_local, (void)x, (void)p, (void)P;
+  if (S) memcpy(g_fast_S, S, sizeof g_fast_S);
+  return 0;
+}
+static int fast_node(void *ctx, int node, int status, const OtState *st) {
+  (void)ctx, (void)node, (void)st;
+  g_fast_status = status;
+  return 0;
+}
+
+/* OT_SS_SENS_IFT and its adjoint of a badly scaled, regular [J; L]; with a negligible column
+ * it stays singular (which steady state is then up to the way there). */
+static void test_steady_scaling(void) {
+  static const int dir[2] = {0, 2};
+  OtModel M;
+  memset(&M, 0, sizeof M);
+  M.n_y = 3;
+  M.n_pars = 4;
+  M.rhs = fast_rhs;
+  M.jac = fast_jac;
+  M.n_dir_p = 2;
+  M.dir_par = dir;
+  M.aug_direct = M.aug_general = fast_aug;
+  M.vjp = fast_vjp;
+  const int parent[1] = {-1}, model[1] = {0}, flags[1] = {OT_NODE_RECORD}, start[1] = {0},
+            count[1] = {2}, code[2] = {OT_STEADY, OT_EMIT}, plain[2] = {0, 0}, taped[2] = {OT_FLAG_TAPE, 0},
+            tau[2] = {-1, -1}, iarg[2] = {0, 5}, darg[2] = {0, 2},
+            iargs[5] = {OT_SS_RHS, 0, OT_SS_SENS_IFT, 1, 0};
+  double dargs[3] = {1e-6, 1000.0, NAN};
+  const OtTree T = {1, parent, model, flags, start, count, 2, code, plain, tau, iarg, darg,
+                    5, iargs, 3, dargs};
+  OtTree Tt = T;
+  Tt.op_flags = taped;
+  const OtOptions opt = {SOLVER_RADAU5, 1e-10, 1e-12, 0, 2, 0.0};
+  const OtSink sink = {NULL, fast_row, fast_node, NULL};
+  for (int c = 0; c < 2; c++) {
+    const double v = 2.0, K = 1e10, d = 1e-3, r = c == 0 ? 100.0 : 1e-5;
+    double x[3] = {v / K, v / d + v / r, v / d}, p[4] = {v, K, d, r}, S0[6] = {0};
+    double P[8] = {1, 0, 0, 0, 0, 0, 1, 0};
+    OtState st = {x, p, S0, P, 0.0, 0.0};
+    const OtStart s0 = {1, &st};
+    memset(g_fast_S, 0, sizeof g_fast_S);
+    g_fast_status = 99;
+    int rc = ot_run(&M, 1, &T, &s0, &opt, &sink);
+    const double want[2] = {1.0 / d, -v / (d * d)}, cot[3] = {0.0, 0.0, 1.0};
+    double g[2] = {0.0, 0.0}, lam[3];
+    OtTape *tape = NULL;
+    int back = ot_run_taped(&M, 1, &Tt, &s0, &opt, NULL, &tape);
+    if (back == 0) back = ot_backward(tape, cot, g, lam);
+    ot_tape_free(tape);
+    int ok = rc == 0;
+    if (c == 0) {
+      ok &= g_fast_status == OT_OK && back == 0 && close_to(g_fast_S[0], 1.0 / K, 1e-9, 0.0);
+      for (int q = 0; q < 2; q++)
+        ok &= close_to(g_fast_S[3 * q + 2], want[q], 1e-9, 0.0) && close_to(g[q], want[q], 1e-9, 0.0);
+    } else {
+      ok &= g_fast_status == OT_SINGULAR && back == OT_SINGULAR;
+    }
+    if (!ok) failures++;
+    printf("%s steady sensitivities, exchange / fast rate %g: rc %d, status %d, adjoint %d, dz %g, %g; %g, %g\n",
+           ok ? "ok  " : "FAIL", r / K, rc, g_fast_status, back, g_fast_S[2], g_fast_S[5], g[0], g[1]);
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Flat tapes: several live, addressed by id, under a global budget     */
 /* ------------------------------------------------------------------ */
@@ -1855,6 +1957,7 @@ int main(void) {
   test_taped_checks();
   test_tau_block();
   test_singular_derived_dt();
+  test_steady_scaling();
   test_tree_fit_offset();
   test_flat_tapes();
   if (n == 0) {
